@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="ja">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="color-scheme" content="dark">
+    <title>AI Vision Agent</title>
+    <link rel="stylesheet" href="/styles.css">
+    <script src="/live2d-adapter.js" defer></script>
+    <script src="/live2d/bootstrap.js" defer></script>
+    <script src="/app.js" defer></script>
+  </head>
+  <body>
+    <header class="topbar">
+      <div>
+        <p class="eyebrow">KIMLAB LOCAL AI</p>
+        <h1>AI Vision Agent</h1>
+      </div>
+      <div class="topbar-status">
+        <span id="runtime-status" class="status-dot" data-state="unknown"></span>
+        <span id="runtime-status-text">接続確認中</span>
+      </div>
+    </header>
+
+    <main class="layout">
+      <section class="stage-panel" aria-label="キャラクター表示">
+        <div id="character-stage" class="character-stage" data-emotion="neutral" data-motion="idle">
+          <div id="live2d-container" class="live2d-container" aria-label="Live2D描画領域"></div>
+          <div id="fallback-avatar" class="fallback-avatar" aria-label="Live2D未設定時の代替表示">
+            <div class="avatar-hair"></div>
+            <div class="avatar-face">
+              <div class="avatar-brow left"></div>
+              <div class="avatar-brow right"></div>
+              <div class="avatar-eye left"></div>
+              <div class="avatar-eye right"></div>
+              <div id="avatar-mouth" class="avatar-mouth"></div>
+            </div>
+            <div class="avatar-body"></div>
+          </div>
+          <div class="camera-preview">
+            <video id="camera" playsinline muted></video>
+            <span id="camera-state">CAMERA OFF</span>
+          </div>
+          <div class="privacy-badge">
+            <span class="privacy-led"></span>
+            画像は既定で保存されません
+          </div>
+          <div id="speech-bubble" class="speech-bubble" hidden></div>
+        </div>
+
+        <div class="controls">
+          <button id="camera-button" class="button secondary" type="button">カメラを開始</button>
+          <button id="agent-button" class="button primary" type="button" disabled>Agentを開始</button>
+          <button id="observe-button" class="button secondary" type="button" disabled>今すぐ観測</button>
+          <button id="stop-button" class="button danger" type="button" disabled>停止</button>
+        </div>
+
+        <p id="activity" class="activity" role="status">待機中</p>
+        <audio id="voice-player" preload="none"></audio>
+        <canvas id="capture-canvas" width="640" height="360" hidden></canvas>
+        <canvas id="difference-canvas" width="32" height="18" hidden></canvas>
+      </section>
+
+      <aside class="inspector" aria-label="Agent状態">
+        <section class="card">
+          <div class="card-heading">
+            <h2>Runtime</h2>
+            <span id="agent-state" class="pill">STOPPED</span>
+          </div>
+          <dl class="runtime-grid">
+            <div><dt>Model</dt><dd id="model-name">-</dd></div>
+            <div><dt>Live2D</dt><dd id="live2d-state">未設定</dd></div>
+            <div><dt>Trace</dt><dd id="trace-id">-</dd></div>
+            <div><dt>Latency</dt><dd id="latency">-</dd></div>
+          </dl>
+        </section>
+
+        <section class="card">
+          <div class="card-heading">
+            <h2>Observation</h2>
+            <span id="confidence" class="pill muted">-</span>
+          </div>
+          <p id="observation-summary" class="summary">まだ観測していません。</p>
+          <div id="event-list" class="tag-list"></div>
+          <details>
+            <summary>JSON</summary>
+            <pre id="observation-json">{}</pre>
+          </details>
+        </section>
+
+        <section class="card">
+          <div class="card-heading">
+            <h2>Action</h2>
+            <span id="reason-code" class="pill muted">-</span>
+          </div>
+          <p id="action-speech" class="summary">行動待ちです。</p>
+          <div id="action-tags" class="tag-list"></div>
+          <details>
+            <summary>JSON</summary>
+            <pre id="action-json">{}</pre>
+          </details>
+        </section>
+
+        <section id="warning-card" class="card warning-card" hidden>
+          <h2>Warnings</h2>
+          <ul id="warning-list"></ul>
+        </section>
+      </aside>
+    </main>
+  </body>
+</html>

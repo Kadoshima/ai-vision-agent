@@ -1,0 +1,88 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://kados-ai.local/schemas/vision.observation.v1.schema.json",
+  "title": "Vision Observation Model Output",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "scene",
+    "summary",
+    "people_count",
+    "events",
+    "visible_objects",
+    "risk_flags",
+    "novelty",
+    "confidence"
+  ],
+  "properties": {
+    "scene": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 80
+    },
+    "summary": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 400
+    },
+    "people_count": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 20
+    },
+    "events": {
+      "type": "array",
+      "maxItems": 8,
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "enum": [
+          "person_entered",
+          "person_left",
+          "person_present",
+          "person_looking_at_camera",
+          "person_speaking",
+          "object_appeared",
+          "object_removed",
+          "scene_changed",
+          "no_significant_change"
+        ]
+      }
+    },
+    "visible_objects": {
+      "type": "array",
+      "maxItems": 20,
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 80
+      }
+    },
+    "risk_flags": {
+      "type": "array",
+      "maxItems": 5,
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "enum": [
+          "possible_fall",
+          "possible_fire",
+          "possible_smoke",
+          "blocked_camera",
+          "unknown_risk"
+        ]
+      }
+    },
+    "novelty": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 1
+    },
+    "confidence": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 1
+    }
+  }
+}

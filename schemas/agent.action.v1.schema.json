@@ -1,0 +1,69 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://kados-ai.local/schemas/agent.action.v1.schema.json",
+  "title": "Agent Action Model Output",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "speech",
+    "emotion",
+    "motion",
+    "gaze",
+    "voice",
+    "tools",
+    "next_observation_ms",
+    "reason_code"
+  ],
+  "properties": {
+    "speech": {
+      "type": "string",
+      "maxLength": 240
+    },
+    "emotion": {
+      "type": "string",
+      "enum": ["neutral", "happy", "surprised", "concerned", "thinking"]
+    },
+    "motion": {
+      "type": "string",
+      "enum": ["idle", "nod", "small_wave", "look_around", "thinking"]
+    },
+    "gaze": {
+      "type": "string",
+      "enum": ["camera", "left", "right", "down", "neutral"]
+    },
+    "voice": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["style", "speed", "pitch"],
+      "properties": {
+        "style": {
+          "type": "string",
+          "enum": ["normal", "cheerful", "calm", "concerned"]
+        },
+        "speed": {
+          "type": "number",
+          "minimum": 0.8,
+          "maximum": 1.3
+        },
+        "pitch": {
+          "type": "number",
+          "minimum": -0.1,
+          "maximum": 0.1
+        }
+      }
+    },
+    "tools": {
+      "type": "array",
+      "maxItems": 0
+    },
+    "next_observation_ms": {
+      "type": "integer",
+      "minimum": 2000,
+      "maximum": 60000
+    },
+    "reason_code": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_]{1,63}$"
+    }
+  }
+}
