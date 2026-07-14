@@ -67,6 +67,23 @@ class ContractTest(unittest.TestCase):
                 trace_id="b" * 32,
             )
 
+    def test_action_clamps_voice_controls_to_safe_range(self) -> None:
+        action = Action.from_model(
+            {
+                "speech": "確認しました",
+                "emotion": "neutral",
+                "motion": "nod",
+                "gaze": "camera",
+                "voice": {"style": "normal", "speed": 2.0, "pitch": -0.5},
+                "tools": [],
+                "next_observation_ms": 5_000,
+                "reason_code": "observation_acknowledged",
+            },
+            trace_id="c" * 32,
+        )
+        self.assertEqual(1.3, action.voice.speed)
+        self.assertEqual(-0.1, action.voice.pitch)
+
     def test_checked_in_schemas_match_runtime_schemas(self) -> None:
         cases = (
             ("vision.observation.v1.schema.json", OBSERVATION_SCHEMA),

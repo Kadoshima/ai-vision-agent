@@ -13,10 +13,11 @@ Implemented and locally verified:
 - Live2D action adapter and Web Audio lip sync
 - health, readiness, status, and Prometheus-format metrics endpoints
 
-The checked-in fallback avatar works without external assets. A licensed Live2D
-model has not yet been integrated, and the real Ollama/VOICEVOX path has not yet
-been exercised on the k3s cluster. See the
-[k3s runbook](../../k3s/apps/ai-vision-agent/README.md) for deployment status.
+The checked-in fallback avatar works without external assets. Runtime 0.1.1 is
+deployed on k3s and has completed a real qwen3-vl observation/decision cycle and
+a VOICEVOX synthesis check. A licensed Live2D model has not yet been integrated.
+See the [k3s runbook](../../k3s/apps/ai-vision-agent/README.md) for deployment
+status and access URLs.
 
 The service hosts a browser UI and runs one complete cycle:
 
@@ -126,8 +127,8 @@ From the repository root:
 PYTHONPATH=services/ai-vision-agent python3 -m unittest discover -s services/ai-vision-agent/tests -v
 ```
 
-The current suite contains 11 contract, Runtime, and HTTP server tests. The
-container image `kimlab/ai-vision-agent:0.1.0` has also passed a mock-mode smoke
+The current suite contains 12 contract, Runtime, and HTTP server tests. The
+container image `kimlab/ai-vision-agent:0.1.1` has also passed a mock-mode smoke
 test for `/healthz` and `/api/cycle`.
 
 ## Current Limitations

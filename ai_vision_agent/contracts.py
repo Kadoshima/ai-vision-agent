@@ -74,6 +74,15 @@ def _number(value: Any, name: str, *, minimum: float, maximum: float) -> float:
     return result
 
 
+def _clamped_number(value: Any, name: str, *, minimum: float, maximum: float) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ContractError(f"{name} must be a number")
+    result = float(value)
+    if not math.isfinite(result):
+        raise ContractError(f"{name} must be finite")
+    return max(minimum, min(maximum, result))
+
+
 def _enum(value: Any, name: str, allowed: tuple[str, ...]) -> str:
     result = _string(value, name, maximum=64)
     if result not in allowed:
@@ -170,8 +179,8 @@ class Voice:
         data = _mapping(value, "voice")
         return cls(
             style=_enum(data.get("style"), "voice.style", VOICE_STYLES),
-            speed=_number(data.get("speed"), "voice.speed", minimum=0.8, maximum=1.3),
-            pitch=_number(data.get("pitch"), "voice.pitch", minimum=-0.1, maximum=0.1),
+            speed=_clamped_number(data.get("speed"), "voice.speed", minimum=0.8, maximum=1.3),
+            pitch=_clamped_number(data.get("pitch"), "voice.pitch", minimum=-0.1, maximum=0.1),
         )
 
 

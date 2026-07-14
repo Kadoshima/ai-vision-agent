@@ -537,6 +537,8 @@ class AgentRuntime:
             f"利用可能なemotion: {', '.join(EMOTIONS)}\n"
             f"利用可能なmotion: {', '.join(MOTIONS)}\n"
             f"利用可能なgaze: {', '.join(GAZES)}\n"
+            "voice.speedは0.8から1.3、voice.pitchは-0.1から0.1にしてください。\n"
+            "next_observation_msは2000から60000にしてください。\n"
             "危険を断定せず、confidenceが低ければ発話せず再観測してください。\n"
             f"Observation: {json.dumps(observation.to_dict(), ensure_ascii=False)}\n"
             f"Recent history: {json.dumps(compact_history, ensure_ascii=False)}"
