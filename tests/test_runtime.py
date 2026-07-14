@@ -124,6 +124,27 @@ class RuntimeTest(unittest.TestCase):
         self.assertIsNone(result["audio_url"])
         self.assertEqual(1, len(result["warnings"]))
 
+    def test_observation_prompt_requires_qwen35_typed_contract(self) -> None:
+        prompt = AgentRuntime._observation_prompt()
+
+        for field in ("scene", "summary", "people_count", "events", "visible_objects", "risk_flags", "novelty", "confidence"):
+            self.assertIn(field, prompt)
+        self.assertIn("8キーを全て", prompt)
+        self.assertIn("JSON配列", prompt)
+        self.assertIn("risk_flagsは空配列", prompt)
+
+    def test_decision_prompt_requires_qwen35_typed_contract(self) -> None:
+        runtime = AgentRuntime(
+            self.settings(),
+            ollama=FakeOllama([]),
+            voicevox=FakeVoicevox(),
+        )
+        prompt = runtime._decision_system_prompt()
+
+        self.assertIn("reason_codeの8キー", prompt)
+        self.assertIn("styleはnormal, cheerful, calm", prompt)
+        self.assertIn("dialogueなど別名キー", prompt)
+
     def test_invalid_image_is_rejected_before_inference(self) -> None:
         ollama = FakeOllama([])
         runtime = AgentRuntime(self.settings(), ollama=ollama, voicevox=FakeVoicevox())

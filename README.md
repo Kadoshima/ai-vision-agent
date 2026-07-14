@@ -13,8 +13,9 @@ Implemented and locally verified:
 - Live2D action adapter and Web Audio lip sync
 - health, readiness, status, and Prometheus-format metrics endpoints
 
-The checked-in fallback avatar works without external assets. Runtime 0.1.2 is
-deployed on k3s and has completed a real qwen3-vl observation/decision cycle and
+The checked-in fallback avatar works without external assets. Runtime 0.1.3 is
+deployed on k3s and has completed a real qwen3.5:9b multimodal
+observation/decision cycle and
 a VOICEVOX synthesis check. The deployment also renders the official Mark-kun
 sample model from the separately managed Live2D PVC. See the
 [k3s runbook](../../k3s/apps/ai-vision-agent/README.md) for deployment status
@@ -53,7 +54,7 @@ access.
 Prepare the model in Ollama and start VOICEVOX, then run:
 
 ```bash
-ollama pull qwen3-vl:8b
+ollama pull qwen3.5:9b
 
 AI_VISION_OLLAMA_URL=http://127.0.0.1:11434 \
 AI_VISION_VOICEVOX_URL=http://127.0.0.1:50021 \
@@ -65,7 +66,7 @@ Important environment variables:
 | Variable | Default |
 |---|---|
 | `AI_VISION_OLLAMA_URL` | `http://ollama.ollama.svc.cluster.local:11434` |
-| `AI_VISION_OLLAMA_MODEL` | `qwen3-vl:8b` |
+| `AI_VISION_OLLAMA_MODEL` | `qwen3.5:9b` |
 | `AI_VISION_OLLAMA_NUM_CTX` | `8192` |
 | `AI_VISION_VOICEVOX_URL` | `http://voicevox:50021` |
 | `AI_VISION_VOICEVOX_SPEAKER` | `3` |
@@ -138,8 +139,8 @@ From the repository root:
 PYTHONPATH=services/ai-vision-agent python3 -m unittest discover -s services/ai-vision-agent/tests -v
 ```
 
-The current suite contains 12 contract, Runtime, and HTTP server tests. The
-container image `kimlab/ai-vision-agent:0.1.2` has also passed a mock-mode smoke
+The current suite contains 14 contract, Runtime, and HTTP server tests. The
+container image `kimlab/ai-vision-agent:0.1.3` has also passed a mock-mode smoke
 test for `/healthz` and `/api/cycle`.
 
 ## Current Limitations
