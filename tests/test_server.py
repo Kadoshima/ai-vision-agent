@@ -69,6 +69,7 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(200, status)
         self.assertIn("text/html", headers["Content-Type"])
         self.assertIn(b"AI Vision Agent", raw)
+        self.assertIn("株式会社Live2D".encode(), raw)
 
     def test_mock_cycle_and_audio_absence(self) -> None:
         status, _, raw = self.harness.request(

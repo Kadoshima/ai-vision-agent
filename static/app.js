@@ -1,6 +1,15 @@
 (() => {
   "use strict";
 
+  function createSessionId() {
+    const values = new Uint32Array(4);
+    if (globalThis.crypto?.getRandomValues) {
+      globalThis.crypto.getRandomValues(values);
+      return `browser-${Array.from(values, (value) => value.toString(16).padStart(8, "0")).join("")}`;
+    }
+    return `browser-${Date.now().toString(36)}${Math.random().toString(36).slice(2)}`;
+  }
+
   const elements = {};
   const state = {
     config: null,
@@ -10,7 +19,7 @@
     timer: null,
     lastFrame: null,
     lastObservedAt: 0,
-    sessionId: `browser-${crypto.randomUUID().replaceAll("-", "")}`,
+    sessionId: createSessionId(),
     audioContext: null,
     analyser: null,
     audioSource: null,
@@ -37,6 +46,7 @@
     elements["observe-button"].addEventListener("click", () => runCycle(true));
     elements["stop-button"].addEventListener("click", stopAll);
     document.addEventListener("ai-vision-live2d-ready", updateLive2DStatus);
+    document.addEventListener("ai-vision-live2d-error", handleLive2DError);
     document.addEventListener("visibilitychange", () => {
       if (document.hidden && state.agentRunning) {
         scheduleNext(2_000);
@@ -367,6 +377,13 @@
       return;
     }
     elements["live2d-state"].textContent = window.AIVisionLive2D?.isReady() ? "ready" : "fallback";
+  }
+
+  function handleLive2DError(event) {
+    if (elements["live2d-state"]) {
+      elements["live2d-state"].textContent = "load error";
+    }
+    showWarnings([`Live2Dを読み込めませんでした: ${event.detail || "unknown error"}`]);
   }
 
   function setActivity(message) {

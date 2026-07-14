@@ -127,6 +127,13 @@ h2 {
   border-radius: 26px;
 }
 
+.live2d-credit {
+  margin: 10px 8px 0;
+  color: var(--muted);
+  font-size: 0.68rem;
+  line-height: 1.55;
+}
+
 .character-stage {
   position: relative;
   min-height: 610px;
