@@ -133,14 +133,19 @@ class OllamaClient:
         *,
         system: str,
         prompt: str,
+        history: list[dict[str, str]] | None = None,
         temperature: float = 0.3,
     ) -> str:
+        messages: list[dict[str, str]] = [{"role": "system", "content": system}]
+        for item in history or []:
+            role = item.get("role")
+            content = item.get("content")
+            if role in {"user", "assistant"} and isinstance(content, str) and content.strip():
+                messages.append({"role": role, "content": content.strip()})
+        messages.append({"role": "user", "content": prompt})
         payload = {
             "model": self.model,
-            "messages": [
-                {"role": "system", "content": system},
-                {"role": "user", "content": prompt},
-            ],
+            "messages": messages,
             "stream": False,
             "think": False,
             "keep_alive": self.keep_alive,

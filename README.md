@@ -4,14 +4,15 @@ Local camera observation and hands-free character conversation runtime.
 
 ## Implementation status
 
-Runtime 0.2.1 is deployed on k3s with:
+Runtime 0.3.3 is deployed on k3s with:
 
 - browser camera capture, scene-change-triggered autonomous observation loop
 - browser microphone capture, voice activity detection, automatic turn ending,
-  and playback interruption when the user starts speaking
-- faster-whisper `small` Japanese STT on a dedicated RTX A5000
+  adaptive noise threshold, and half-duplex echo suppression
+- faster-whisper `large-v3-turbo` Japanese STT on a dedicated RTX A5000
 - qwen3.5:2b for short conversation and qwen3.5:9b for visual/complex turns
-- cached visual Observation context injected into later conversation turns
+- periodic silent visual Observation updates injected into the next conversation turn
+- exact duplicate audio transcripts suppressed for four seconds
 - bounded in-memory observation and dialogue history
 - VOICEVOX synthesis, browser audio playback, and Web Audio lip sync
 - Live2D action adapter and the separately managed Momose Hiyori sample on PVC
@@ -22,11 +23,12 @@ The two runtime paths are:
 ```text
 browser camera
   -> qwen3.5:9b visual Observation JSON
-  -> qwen3.5:9b autonomous Action JSON
-  -> VOICEVOX WAV + Live2D
+  -> cached latest visual context
+  -> silent allowlisted Live2D action
 
 browser microphone
-  -> browser VAD -> faster-whisper transcript
+  -> browser VAD -> complete 16kHz WAV -> faster-whisper transcript
+  -> latest visual context + role-based dialogue history
   -> qwen3.5:2b or qwen3.5:9b natural-language reply
   -> allowlisted Runtime Action -> VOICEVOX WAV + Live2D
 ```
@@ -66,6 +68,7 @@ localhost. A LAN URL using plain HTTP is not a secure browser context.
 | `AI_VISION_VOICEVOX_SPEAKER` | `3` |
 | `AI_VISION_TTS_ENABLED` | `true` |
 | `AI_VISION_ALWAYS_SPEAK` | `false`; make autonomous cycles speak for testing |
+| `AI_VISION_DUPLICATE_AUDIO_WINDOW_SECONDS` | `4`; suppress repeated STT results |
 | `AI_VISION_MOCK_MODE` | `false` |
 | `AI_VISION_PERSONA` | Built-in short Japanese laboratory persona |
 | `AI_VISION_LIVE2D_DIR` | `/live2d` |
@@ -78,7 +81,7 @@ localhost. A LAN URL using plain HTTP is not a secure browser context.
 | `GET /readyz` | Both Ollama models, STT, and VOICEVOX readiness |
 | `GET /api/status` | UI-readable upstream status |
 | `GET /api/config` | Public browser configuration |
-| `POST /api/cycle` | Run camera observation, autonomous decision, and TTS |
+| `POST /api/cycle` | Refresh the cached visual context and silent Live2D action |
 | `POST /api/conversation` | Run one text conversation turn |
 | `POST /api/conversation/audio?session_id=...` | Transcribe one audio turn and respond |
 | `POST /api/session/reset` | Clear one session's observation/dialogue history |
@@ -131,19 +134,20 @@ PYTHONPATH=services/ai-vision-agent \
   python3 -m unittest discover -s services/ai-vision-agent/tests -v
 ```
 
-The current suite contains 22 contract, Runtime, and HTTP server tests. Runtime
-0.2.1 has also passed real-cluster checks for both model routes, Japanese WAV
+The current suite contains 26 contract, Runtime, and HTTP server tests. Runtime
+0.3.3 has also passed real-cluster checks for both model routes, Japanese WAV
 transcription, VOICEVOX output, and a headless browser check covering Hiyori,
 microphone permission, text conversation, and audio playback.
 
 ## Current limitations
 
 - Conversation is turn-based HTTP; response text and audio are not streamed.
-- Browser VAD interrupts local playback immediately, but an aborted browser
-  request does not cancel inference already running on Ollama.
+- Microphone input is intentionally paused during recognition and assistant
+  playback to prevent the speaker output from being transcribed as a new turn.
+  Barge-in is disabled until an echo-reference-aware audio path is implemented.
 - VOICEVOX synthesizes a whole reply before playback. It is currently the main
   latency bottleneck; sentence-level audio queues are the next optimization.
-- VLM context is the latest cached autonomous Observation, not a fresh frame on
+- VLM context is the latest cached silent Observation, not a fresh frame on
   every voice turn.
 - State, history, metrics, and generated WAV data are lost after Pod restart.
 - External tool execution and persistent memory remain disabled.

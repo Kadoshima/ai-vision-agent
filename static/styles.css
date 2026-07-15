@@ -459,6 +459,12 @@ h2 {
   animation: mic-pulse 750ms ease-in-out infinite alternate;
 }
 
+.mic-led[data-state="processing"],
+.mic-led[data-state="assistant"] {
+  background: #ffd166;
+  box-shadow: 0 0 14px rgba(255, 209, 102, 0.7);
+}
+
 .conversation-log {
   display: flex;
   flex-direction: column;

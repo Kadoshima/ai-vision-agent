@@ -47,6 +47,16 @@ class FakeOllama:
         return {"ok": True, "model_available": True}
 
 
+class FakeTextOllama(FakeOllama):
+    def __init__(self, responses: list[str]) -> None:
+        super().__init__([])
+        self.text_responses = responses
+
+    def chat_text(self, **kwargs):
+        self.calls.append(kwargs)
+        return self.text_responses.pop(0)
+
+
 class FakeVoicevox:
     def __init__(self, *, fail: bool = False) -> None:
         self.fail = fail
@@ -93,40 +103,76 @@ class RuntimeTest(unittest.TestCase):
             "image_base64": JPEG_BASE64,
         }
 
-    def test_cycle_runs_observation_decision_and_tts(self) -> None:
-        ollama = FakeOllama([observation(), action()])
+    def test_cycle_refreshes_visual_context_without_tts(self) -> None:
+        ollama = FakeOllama([observation()])
         voicevox = FakeVoicevox()
         runtime = AgentRuntime(self.settings(), ollama=ollama, voicevox=voicevox)
 
         result = runtime.cycle(self.payload())
 
         self.assertEqual("一人がカメラの前にいる", result["observation"]["summary"])
-        self.assertEqual("こんにちは。", result["action"]["speech"])
-        self.assertRegex(result["audio_url"], r"^/api/audio/[a-f0-9]{32}\.wav$")
-        trace_id = result["trace_id"]
-        self.assertTrue(runtime.audio.get(trace_id).startswith(b"RIFF"))
-        self.assertEqual(2, len(ollama.calls))
-        self.assertEqual(1, len(voicevox.calls))
+        self.assertEqual("", result["action"]["speech"])
+        self.assertEqual("visual_context_updated", result["action"]["reason_code"])
+        self.assertIsNone(result["audio_url"])
+        self.assertEqual("look_around", result["action"]["motion"])
+        self.assertEqual(1, len(ollama.calls))
+        self.assertEqual(0, len(voicevox.calls))
         self.assertEqual([JPEG_BASE64], ollama.calls[0]["images"])
-        self.assertIsNone(ollama.calls[1].get("images"))
 
-    def test_repeated_speech_is_suppressed(self) -> None:
-        ollama = FakeOllama([observation(), action(), observation(), action()])
+    def test_repeated_observations_remain_silent(self) -> None:
+        ollama = FakeOllama([observation(), observation()])
         voicevox = FakeVoicevox()
         runtime = AgentRuntime(self.settings(), ollama=ollama, voicevox=voicevox)
 
         first = runtime.cycle(self.payload())
         second = runtime.cycle(self.payload())
 
-        self.assertEqual("こんにちは。", first["action"]["speech"])
+        self.assertEqual("", first["action"]["speech"])
         self.assertEqual("", second["action"]["speech"])
-        self.assertEqual("repetition_suppressed", second["action"]["reason_code"])
+        self.assertEqual("visual_context_updated", second["action"]["reason_code"])
         self.assertIsNone(second["audio_url"])
-        self.assertEqual(1, len(voicevox.calls))
+        self.assertEqual(0, len(voicevox.calls))
+
+    def test_empty_low_novelty_scene_maps_to_valid_idle_action(self) -> None:
+        empty_scene = observation("誰もいない静かな部屋")
+        empty_scene.update({"people_count": 0, "events": ["no_significant_change"], "novelty": 0.1})
+        runtime = AgentRuntime(
+            self.settings(),
+            ollama=FakeOllama([empty_scene]),
+            voicevox=FakeVoicevox(),
+        )
+
+        result = runtime.cycle(self.payload("empty-scene"))
+
+        self.assertEqual("idle", result["action"]["motion"])
+        self.assertEqual("neutral", result["action"]["gaze"])
+        self.assertEqual("", result["action"]["speech"])
+
+    def test_cycle_normalizes_bounded_visual_context_before_validation(self) -> None:
+        noisy = observation("長い観測です")
+        noisy.update({
+            "scene": "very long scene " * 20,
+            "events": ["unsupported_event", "person_present", "person_present"],
+            "visible_objects": ["x" * 120, "x" * 120, 123],
+            "risk_flags": ["unsupported_risk"],
+        })
+        runtime = AgentRuntime(
+            self.settings(),
+            ollama=FakeOllama([noisy]),
+            voicevox=FakeVoicevox(),
+        )
+
+        result = runtime.cycle(self.payload("normalized-scene"))
+
+        self.assertLessEqual(len(result["observation"]["scene"]), 80)
+        self.assertEqual(["person_present"], result["observation"]["events"])
+        self.assertEqual([], result["observation"]["risk_flags"])
+        self.assertEqual(1, len(result["observation"]["visible_objects"]))
+        self.assertEqual(80, len(result["observation"]["visible_objects"][0]))
 
     def test_tts_failure_keeps_visual_action(self) -> None:
         runtime = AgentRuntime(
-            self.settings(),
+            self.settings(always_speak=True),
             ollama=FakeOllama([observation(), action()]),
             voicevox=FakeVoicevox(fail=True),
         )
@@ -234,7 +280,7 @@ class RuntimeTest(unittest.TestCase):
         self.assertIsNotNone(result["audio_url"])
 
     def test_visual_question_uses_deep_model_and_cached_observation(self) -> None:
-        deep = FakeOllama([observation("机に赤い本がある"), action("赤い本が見えます。"), action("直近の観測では赤い本が見えたよ。")])
+        deep = FakeOllama([observation("机に赤い本がある"), action("直近の観測では赤い本が見えたよ。")])
         runtime = AgentRuntime(
             self.settings(tts_enabled=False),
             ollama=deep,
@@ -248,7 +294,8 @@ class RuntimeTest(unittest.TestCase):
 
         self.assertEqual("deep", result["route"])
         self.assertEqual("机に赤い本がある", result["visual_context"]["summary"])
-        self.assertIn("Visual context", deep.calls[-1]["prompt"])
+        self.assertIn("Latest visual context", deep.calls[-1]["prompt"])
+        self.assertIn("机に赤い本がある", deep.calls[-1]["prompt"])
 
     def test_audio_is_transcribed_then_routed_to_conversation(self) -> None:
         transcriber = FakeTranscriber("こんにちは、元気？")
@@ -269,6 +316,50 @@ class RuntimeTest(unittest.TestCase):
         self.assertEqual("こんにちは、元気？", result["transcript"]["text"])
         self.assertEqual("元気だよ。話せてうれしい。", result["action"]["speech"])
         self.assertEqual("audio/webm;codecs=opus", transcriber.calls[0]["content_type"])
+
+    def test_duplicate_audio_transcript_is_ignored_before_second_reply(self) -> None:
+        transcriber = FakeTranscriber("同じ音声です")
+        fast = FakeOllama([action("一度だけ返事します。")])
+        runtime = AgentRuntime(
+            self.settings(tts_enabled=False),
+            ollama=FakeOllama([]),
+            fast_ollama=fast,
+            voicevox=FakeVoicevox(),
+            transcriber=transcriber,
+        )
+
+        first = runtime.transcribe_and_converse(
+            b"first-wav",
+            content_type="audio/wav",
+            session_id="duplicate-audio",
+        )
+        second = runtime.transcribe_and_converse(
+            b"second-wav",
+            content_type="audio/wav",
+            session_id="duplicate-audio",
+        )
+
+        self.assertEqual("一度だけ返事します。", first["action"]["speech"])
+        self.assertTrue(second["ignored"])
+        self.assertEqual("duplicate_audio_transcript", second["ignore_reason"])
+        self.assertEqual(1, len(fast.calls))
+
+    def test_text_model_receives_role_history_separately_from_latest_turn(self) -> None:
+        fast = FakeTextOllama(["最初の返事です。", "次の話題に答えます。"])
+        runtime = AgentRuntime(
+            self.settings(tts_enabled=False),
+            ollama=FakeOllama([]),
+            fast_ollama=fast,
+            voicevox=FakeVoicevox(),
+        )
+
+        runtime.conversation({"session_id": "role-history", "text": "最初の話題です"})
+        runtime.conversation({"session_id": "role-history", "text": "次の話題です"})
+
+        latest_call = fast.calls[-1]
+        self.assertIn('Latest user utterance: "次の話題です"', latest_call["prompt"])
+        self.assertEqual("user", latest_call["history"][0]["role"])
+        self.assertEqual("assistant", latest_call["history"][1]["role"])
 
     def test_conversation_reply_removes_an_exact_echo_of_user_text(self) -> None:
         cleaned = AgentRuntime._clean_conversation_reply(
