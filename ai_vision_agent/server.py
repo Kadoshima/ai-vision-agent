@@ -29,7 +29,7 @@ def make_handler(
     live2d_dir: Path | None,
 ) -> type[BaseHTTPRequestHandler]:
     class Handler(BaseHTTPRequestHandler):
-        server_version = "AIVisionAgent/0.1"
+        server_version = "AIVisionAgent/0.5"
         protocol_version = "HTTP/1.1"
 
         def do_GET(self) -> None:  # noqa: N802

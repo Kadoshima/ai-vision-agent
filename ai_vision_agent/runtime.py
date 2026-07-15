@@ -330,6 +330,38 @@ class SessionStore:
                 {"role": "assistant", "content": action.speech, "model": model}
             )
 
+    def record_interrupted_dialogue(
+        self,
+        session_id: str,
+        *,
+        user_text: str,
+        assistant_spoken: str,
+        model: str,
+    ) -> None:
+        """Preserve only the part of an aborted turn that the user actually heard."""
+        entries: list[dict[str, str]] = [{"role": "user", "content": user_text}]
+        if assistant_spoken:
+            entries.append(
+                {"role": "assistant", "content": assistant_spoken, "model": model}
+            )
+        with self._lock:
+            session = self._get(session_id)
+            dialogue = list(session.dialogue)
+            if (
+                len(dialogue) >= 2
+                and self._dialogue_identity(dialogue[-2])
+                == ("user", " ".join(user_text.split()))
+                and dialogue[-1].get("role") == "assistant"
+            ):
+                session.dialogue.pop()
+                session.dialogue.pop()
+            tail = list(session.dialogue)[-len(entries):]
+            if [self._dialogue_identity(item) for item in tail] == [
+                self._dialogue_identity(item) for item in entries
+            ]:
+                return
+            session.dialogue.extend(entries)
+
     def append_audio_fragment(self, session_id: str, text: str) -> str:
         normalized = " ".join(text.split())
         with self._lock:
@@ -373,6 +405,10 @@ class SessionStore:
         speech = " ".join(action.speech.lower().split())
         return f"{action.reason_code}:{speech}"
 
+    @staticmethod
+    def _dialogue_identity(item: dict[str, str]) -> tuple[str | None, str]:
+        return item.get("role"), " ".join(item.get("content", "").split())
+
 
 class AudioCache:
     def __init__(self, maximum_items: int) -> None:
@@ -415,6 +451,7 @@ class Metrics:
             "decision_duration_seconds_sum": 0,
             "tts_duration_seconds_sum": 0,
             "conversations_total": 0,
+            "interruptions_total": 0,
             "stt_failed_total": 0,
         }
         self._lock = threading.Lock()
@@ -439,6 +476,8 @@ class Metrics:
             f"ai_vision_agent_tts_failed_total {values['tts_failed_total']:.0f}",
             "# TYPE ai_vision_agent_conversations_total counter",
             f"ai_vision_agent_conversations_total {values['conversations_total']:.0f}",
+            "# TYPE ai_vision_agent_interruptions_total counter",
+            f"ai_vision_agent_interruptions_total {values['interruptions_total']:.0f}",
             "# TYPE ai_vision_agent_stt_failed_total counter",
             f"ai_vision_agent_stt_failed_total {values['stt_failed_total']:.0f}",
         ]
@@ -519,6 +558,8 @@ class AgentRuntime:
             "fast_model": self.settings.ollama_fast_model,
             "fast_model_role": "backchannel_selector",
             "conversation_enabled": True,
+            "duplex_preview": True,
+            "barge_in_enabled": True,
             "stt_enabled": self.settings.stt_enabled,
             "tts_enabled": self.settings.tts_enabled,
             "always_speak": self.settings.always_speak,
@@ -742,6 +783,15 @@ class AgentRuntime:
         if not isinstance(payload, dict):
             raise RequestError("request body must be an object")
         session_id = self._validate_session_id(payload.get("session_id", "default"))
+        interrupted_turn = self._validate_interrupted_turn(payload.get("interrupted_turn"))
+        if interrupted_turn:
+            self.sessions.record_interrupted_dialogue(
+                session_id,
+                user_text=interrupted_turn["user_text"],
+                assistant_spoken=interrupted_turn["assistant_spoken"],
+                model=self.settings.ollama_model,
+            )
+            self.metrics.add("interruptions_total")
         if payload.get("use_pending_audio") is True:
             text = self.sessions.commit_audio_fragments(session_id)
             if not text:
@@ -749,7 +799,7 @@ class AgentRuntime:
         else:
             request = self._validate_conversation_request(payload)
             text = request["text"]
-        yield from self._stream_response(session_id, text)
+        yield from self._stream_response(session_id, text, interrupted_turn=interrupted_turn)
 
     def transcribe_and_converse(
         self,
@@ -875,7 +925,13 @@ class AgentRuntime:
             },
         }
 
-    def _stream_response(self, session_id: str, text: str) -> Iterator[dict[str, Any]]:
+    def _stream_response(
+        self,
+        session_id: str,
+        text: str,
+        *,
+        interrupted_turn: dict[str, str] | None = None,
+    ) -> Iterator[dict[str, Any]]:
         started = time.monotonic()
         decision_started = time.monotonic()
         trace_id = uuid.uuid4().hex
@@ -890,6 +946,7 @@ class AgentRuntime:
             "model": self.settings.ollama_model,
             "backchannel": backchannel,
             "visual_context": observation,
+            "resumed_after_interrupt": interrupted_turn is not None,
         }
 
         if self.settings.mock_mode:
@@ -897,7 +954,11 @@ class AgentRuntime:
         elif hasattr(self.ollama, "chat_text_stream"):
             chunks = self.ollama.chat_text_stream(
                 system=self._conversation_system_prompt(),
-                prompt=self._conversation_prompt(text, observation),
+                prompt=self._conversation_prompt(
+                    text,
+                    observation,
+                    interrupted_turn=interrupted_turn,
+                ),
                 history=dialogue[-8:],
                 temperature=0.45,
             )
@@ -905,7 +966,11 @@ class AgentRuntime:
             chunks = iter([
                 self.ollama.chat_text(
                     system=self._conversation_system_prompt(),
-                    prompt=self._conversation_prompt(text, observation),
+                    prompt=self._conversation_prompt(
+                        text,
+                        observation,
+                        interrupted_turn=interrupted_turn,
+                    ),
                     history=dialogue[-8:],
                     temperature=0.45,
                 )
@@ -913,7 +978,11 @@ class AgentRuntime:
         else:
             reply = self.ollama.chat_json(
                 system=self._conversation_system_prompt(),
-                prompt=self._conversation_prompt(text, observation),
+                prompt=self._conversation_prompt(
+                    text,
+                    observation,
+                    interrupted_turn=interrupted_turn,
+                ),
                 schema=FAST_REPLY_SCHEMA,
                 temperature=0.45,
             )
@@ -1171,14 +1240,41 @@ class AgentRuntime:
             raise RequestError("text must contain 1 to 1000 characters")
         return {"session_id": session_id, "text": text}
 
+    @staticmethod
+    def _validate_interrupted_turn(value: Any) -> dict[str, str] | None:
+        if value is None:
+            return None
+        if not isinstance(value, dict):
+            raise RequestError("interrupted_turn must be an object")
+        user_text = value.get("user_text")
+        assistant_spoken = value.get("assistant_spoken", "")
+        if not isinstance(user_text, str) or not isinstance(assistant_spoken, str):
+            raise RequestError("interrupted_turn fields must be strings")
+        user_text = " ".join(user_text.split())
+        assistant_spoken = " ".join(assistant_spoken.split())
+        if not user_text or len(user_text) > 1_000:
+            raise RequestError("interrupted_turn.user_text must contain 1 to 1000 characters")
+        if len(assistant_spoken) > 500:
+            raise RequestError("interrupted_turn.assistant_spoken exceeds 500 characters")
+        return {
+            "user_text": user_text,
+            "assistant_spoken": assistant_spoken,
+        }
+
     def _conversation_system_prompt(self) -> str:
         return (
             f"{self.settings.persona} ユーザーとの音声会話として応答してください。"
             "友人と話すような自然な口調にし、過度な敬語やカスタマーサポート調は避けてください。"
             "自然な会話のテンポを保ちつつ、質問には中身のある具体的な回答をしてください。"
             "簡単な問いは1から2文、説明が必要なら3から5文を目安にし、必要な情報を削りすぎないでください。"
+            "ユーザーが『短く』『要点だけ』と頼んだら1から2文に収め、"
+            "『説明しますね』『結論から言うと』のような予告で一文を使わず内容から始めてください。"
             "毎回挨拶を繰り返さず、相づちだけで終わらせず、質問には直接答えてください。"
-            "知らない事実や数値を作らず、情報がなければ正直にその範囲を伝えてください。"
+            "知らない事実や数値は作らないでください。不確かさは内部で判断し、日常会話では"
+            "『たぶん』『〜っぽい』『そう見えるね』のような自然な言い方へ溶かしてください。"
+            "『確認できる範囲では』『提供された情報では』『私はこれしか確認できないので』"
+            "のような免責調の前置きは、確度を直接聞かれた場合や医療・法律・安全など"
+            "判断に重大な影響がある場合を除いて使わないでください。"
             "会話を続ける必要がない場面で、毎回答えの末尾に質問を付けないでください。"
             "会話履歴の最後のassistant返答を繰り返さず、必ず最新のuser発話へ答えてください。"
             "Visual contextは過去の観測であり、現在も同じとは断定しないでください。"
@@ -1237,6 +1333,8 @@ class AgentRuntime:
     def _conversation_prompt(
         text: str,
         observation: dict[str, Any] | None,
+        *,
+        interrupted_turn: dict[str, str] | None = None,
     ) -> str:
         visual_context = None
         if observation:
@@ -1251,9 +1349,20 @@ class AgentRuntime:
                     "confidence",
                 )
             }
+        interruption_context = ""
+        if interrupted_turn:
+            spoken = interrupted_turn.get("assistant_spoken", "")
+            interruption_context = (
+                "直前の応答はユーザーに割り込まれて中断されました。\n"
+                f"Interrupted user utterance: {json.dumps(interrupted_turn['user_text'], ensure_ascii=False)}\n"
+                f"Assistant speech already heard: {json.dumps(spoken, ensure_ascii=False)}\n"
+                "すでに聞こえた発話は確定済みです。同じ内容を言い換えて戻ることも避け、"
+                "その先から、または最新発話への答えから自然に続けてください。\n"
+            )
         return (
             "次の最新発話へ直接返答してください。視覚情報は発話への回答に関係するときだけ"
             "補助情報として使い、視覚情報そのものへ勝手に返答しないでください。\n"
+            f"{interruption_context}"
             f"Latest visual context: {json.dumps(visual_context, ensure_ascii=False)}\n"
             f"Latest user utterance: {json.dumps(text, ensure_ascii=False)}\n"
             "視覚情報がない場合や無関係な場合も、最新発話には通常どおり答えてください。"

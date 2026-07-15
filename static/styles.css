@@ -502,6 +502,11 @@ h2 {
   border-bottom-left-radius: 3px;
 }
 
+.conversation-message.assistant.interrupted {
+  opacity: 0.72;
+  border: 1px dashed rgba(255, 209, 102, 0.45);
+}
+
 .conversation-form {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;

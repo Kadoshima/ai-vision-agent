@@ -420,6 +420,72 @@ class RuntimeTest(unittest.TestCase):
         self.assertEqual(1, len(deep.calls))
         self.assertEqual(3, len(fast.calls))
 
+    def test_interrupted_stream_replaces_unheard_reply_and_replans(self) -> None:
+        deep = FakeStreamingOllama([
+            ["まだ説明の途中です。", "この部分は聞かれていません。"],
+            ["うん、割り込みの内容から続けるね。"],
+        ])
+        fast = FakeOllama([{"choice": "none"}, {"choice": "none"}])
+        runtime = AgentRuntime(
+            self.settings(tts_enabled=False),
+            ollama=deep,
+            fast_ollama=fast,
+            voicevox=FakeVoicevox(),
+        )
+
+        list(runtime.stream_conversation({
+            "session_id": "barge-in",
+            "text": "最初の質問",
+        }))
+        events = list(runtime.stream_conversation({
+            "session_id": "barge-in",
+            "text": "途中だけど補足するね",
+            "interrupted_turn": {
+                "user_text": "最初の質問",
+                "assistant_spoken": "まだ説明の途中です。",
+            },
+        }))
+
+        self.assertTrue(events[0]["resumed_after_interrupt"])
+        self.assertIn("すでに聞こえた発話は確定済み", deep.calls[-1]["prompt"])
+        self.assertIn("途中だけど補足するね", deep.calls[-1]["prompt"])
+        self.assertEqual(
+            [
+                {"role": "user", "content": "最初の質問"},
+                {
+                    "role": "assistant",
+                    "content": "まだ説明の途中です。",
+                    "model": "qwen3.5:9b",
+                },
+            ],
+            deep.calls[-1]["history"],
+        )
+        self.assertIn("ai_vision_agent_interruptions_total 1", runtime.metrics.render())
+
+    def test_interrupted_turn_validation_is_bounded(self) -> None:
+        with self.assertRaisesRegex(RequestError, "interrupted_turn fields"):
+            AgentRuntime._validate_interrupted_turn({"user_text": "話", "assistant_spoken": 1})
+        with self.assertRaisesRegex(RequestError, "assistant_spoken exceeds"):
+            AgentRuntime._validate_interrupted_turn({
+                "user_text": "話",
+                "assistant_spoken": "長" * 501,
+            })
+
+    def test_conversation_prompt_keeps_uncertainty_in_character(self) -> None:
+        runtime = AgentRuntime(
+            self.settings(),
+            ollama=FakeOllama([]),
+            voicevox=FakeVoicevox(),
+        )
+
+        prompt = runtime._conversation_system_prompt()
+
+        self.assertIn("不確かさは内部で判断", prompt)
+        self.assertIn("確認できる範囲では", prompt)
+        self.assertIn("免責調の前置き", prompt)
+        self.assertIn("要点だけ", prompt)
+        self.assertIn("予告で一文を使わず", prompt)
+
     def test_sentence_extraction_keeps_incomplete_tail(self) -> None:
         sentences, remaining = AgentRuntime._extract_complete_sentences(
             "最初の文です。次も質問ですか？まだ途中"

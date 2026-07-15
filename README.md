@@ -4,7 +4,7 @@ Local camera observation and hands-free character conversation runtime.
 
 ## Implementation status
 
-Runtime 0.4.0 is deployed on k3s with:
+Runtime 0.5.0 is deployed on k3s with:
 
 - browser camera capture, scene-change-triggered autonomous observation loop
 - browser microphone capture, adaptive voice activity detection, 550ms speech
@@ -16,6 +16,10 @@ Runtime 0.4.0 is deployed on k3s with:
 - bounded in-memory observation and dialogue history
 - streamed 9B text, phrase/sentence-level VOICEVOX synthesis overlapped with generation,
   queued browser playback, and Web Audio lip sync
+- duplex-preview barge-in: microphone monitoring continues during generation and
+  playback, then aborts and replans from the new speech plus the already-heard prefix
+- immersive uncertainty policy: ordinary uncertainty is expressed in-character
+  instead of as repeated evidence or capability disclaimers
 - Live2D action adapter and the separately managed Momose Hiyori sample on PVC
 - health, readiness, status, and Prometheus-format metrics endpoints
 
@@ -28,13 +32,20 @@ browser camera
   -> silent allowlisted Live2D action
 
 browser microphone
-  -> browser VAD -> non-overlapping 16kHz WAV chunks -> faster-whisper
+  -> continuous browser VAD, including during assistant playback
+  -> non-overlapping 16kHz WAV chunks -> faster-whisper
   -> accumulated transcript -> qwen3.5:0.8b fixed backchannel selection
   -> turn commit after about 1.3s total silence
   -> latest visual context + role-based dialogue history
   -> streamed qwen3.5:9b natural-language reply
   -> completed speakable phrase -> VOICEVOX while later text is generated
   -> ordered WAV playback + allowlisted Runtime Action + Live2D
+
+barge-in while generating or speaking
+  -> stop queued audio + abort active Ollama stream
+  -> preserve interrupted user turn + approximate already-played assistant prefix
+  -> append new STT fragments + latest visual context
+  -> restart qwen3.5:9b without repeating unheard or already-heard text
 ```
 
 Camera frames and microphone audio are processed in memory and are not written
@@ -104,6 +115,23 @@ Text conversation request:
 }
 ```
 
+An interrupted continuation can additionally include:
+
+```json
+{
+  "session_id": "browser-example",
+  "text": "途中だけど補足するね",
+  "interrupted_turn": {
+    "user_text": "さっきの案を詳しく説明して",
+    "assistant_spoken": "まず構成を二つに分けると"
+  }
+}
+```
+
+The server replaces a prematurely committed full answer with only the text that
+the browser reports as already played, then regenerates against the latest
+cached VLM observation. The field is bounded and treated as untrusted context.
+
 Audio endpoints accept `audio/webm`, `audio/ogg`, `audio/wav`, `audio/mp4`, or
 `audio/mpeg` as the raw request body. The browser captures PCM, downsamples it
 to 16kHz mono, and sends non-overlapping 16-bit WAV chunks. A 550ms pause sends
@@ -118,7 +146,7 @@ to VOICEVOX on a worker while Ollama continues generating later text.
 ## TTS latency choice
 
 VOICEVOX remains the active Japanese TTS because it provides the selected
-character voices and a stable local HTTP API. Runtime 0.4.0 explicitly gives
+character voices and a stable local HTTP API. Runtime 0.5.0 explicitly gives
 the CPU engine four threads, pre-generates the finite set of backchannels, and
 hides full-reply synthesis latency through phrase-level overlap. The official
 VOICEVOX engine also has an NVIDIA image, but both RTX A5000 devices are already
@@ -160,8 +188,8 @@ PYTHONPATH=services/ai-vision-agent \
   python3 -m unittest discover -s services/ai-vision-agent/tests -v
 ```
 
-The current suite contains 31 contract, Runtime, and HTTP server tests. Runtime
-0.4.0 has also passed real-cluster checks for chunked Japanese WAV
+The current suite contains 34 contract, Runtime, and HTTP server tests. Runtime
+0.5.0 retains the real-cluster checks established for chunked Japanese WAV
 transcription, transcript accumulation, streamed 9B text, and ordered VOICEVOX
 phrase output. Browser camera and microphone permission still require a
 localhost or HTTPS origin.
@@ -174,12 +202,18 @@ acknowledgement is emitted earlier, at roughly 0.56s on warm models.
 ## Current limitations
 
 - STT is low-latency chunked transcription, not a token-streaming recognizer.
-- Partial backchannels rely on browser echo cancellation. Microphone input is
-  gated during the committed 9B reply and sentence playback; full-duplex
-  barge-in still needs an echo-reference-aware audio path.
+- This release is an interruptible cascade, not an audio-native full-duplex
+  model. Barge-in relies on browser echo cancellation plus an output-aware VAD
+  threshold; headphones give the most reliable test.
 - VOICEVOX returns one complete WAV per speakable phrase. Audio samples themselves are
   not streamed from the synthesizer.
 - VLM context is the latest cached silent Observation, not a fresh frame on
   every voice turn.
 - State, history, metrics, and generated WAV data are lost after Pod restart.
 - External tool execution and persistent memory remain disabled.
+
+The native speech-model evaluation and GPU constraints are documented in
+[FULL_DUPLEX.md](FULL_DUPLEX.md). The current first-choice Japanese experiment
+is Apache-2.0 `LLM-jp-Moshi-v1`; it requires a dedicated 24 GB GPU and therefore
+cannot run concurrently with the existing dedicated faster-whisper pod on this
+two-GPU host without changing the resource profile.

@@ -50,6 +50,9 @@
     pendingUserElement: null,
     streamingAssistantElement: null,
     lastBackchannelAt: 0,
+    activeResponse: null,
+    activePlayback: null,
+    pendingInterruption: null,
   };
 
   document.addEventListener("DOMContentLoaded", initialize);
@@ -200,11 +203,7 @@
     if (!input.length) {
       return;
     }
-    if (
-      state.conversationInFlight
-      || state.assistantSpeaking
-      || performance.now() < state.micSuppressedUntil
-    ) {
+    if (performance.now() < state.micSuppressedUntil) {
       state.utteranceActive = false;
       state.micChunks = [];
       state.micPreRoll = [];
@@ -217,7 +216,10 @@
       state.micPreRoll.push(chunk);
       const maximumChunks = Math.max(
         2,
-        Math.ceil((state.micContext.sampleRate * 0.65) / chunk.length),
+        Math.ceil(
+          (state.micContext.sampleRate * (state.assistantSpeaking ? 0.28 : 0.65))
+          / chunk.length,
+        ),
       );
       state.micPreRoll = state.micPreRoll.slice(-maximumChunks);
     }
@@ -240,11 +242,7 @@
       }
       const rms = Math.sqrt(energy / samples.length);
       const now = performance.now();
-      const blocked = (
-        state.conversationInFlight
-        || state.assistantSpeaking
-        || now < state.micSuppressedUntil
-      );
+      const blocked = now < state.micSuppressedUntil;
       if (blocked) {
         state.voiceCandidateAt = 0;
         state.micPreRoll = [];
@@ -252,7 +250,11 @@
         return;
       }
 
-      const startThreshold = Math.min(0.04, Math.max(0.01, state.micNoiseFloor * 3.2));
+      const ordinaryThreshold = Math.min(0.04, Math.max(0.01, state.micNoiseFloor * 3.2));
+      const outputRms = assistantOutputRms();
+      const startThreshold = state.assistantSpeaking
+        ? Math.min(0.085, Math.max(0.018, ordinaryThreshold, outputRms * 0.32))
+        : ordinaryThreshold;
       const endThreshold = Math.max(0.006, startThreshold * 0.55);
       const voiced = rms >= (state.utteranceActive ? endThreshold : startThreshold);
       if (
@@ -267,7 +269,8 @@
 
       if (!state.utteranceActive && voiced) {
         state.voiceCandidateAt ||= now;
-        if (now - state.voiceCandidateAt >= 160) {
+        const candidateMs = state.assistantSpeaking || state.conversationInFlight ? 260 : 160;
+        if (now - state.voiceCandidateAt >= candidateMs) {
           beginUtterance(now);
         }
       } else if (!voiced) {
@@ -291,10 +294,24 @@
     tick();
   }
 
+  function assistantOutputRms() {
+    if (!state.assistantSpeaking || !state.analyser) {
+      return 0;
+    }
+    const output = new Uint8Array(state.analyser.fftSize);
+    state.analyser.getByteTimeDomainData(output);
+    let energy = 0;
+    for (const value of output) {
+      const normalized = (value - 128) / 128;
+      energy += normalized * normalized;
+    }
+    return Math.sqrt(energy / output.length);
+  }
+
   function beginUtterance(now) {
     clearTimeout(state.turnCommitTimer);
     state.turnCommitTimer = null;
-    if (state.assistantSpeaking) {
+    if (state.assistantSpeaking || state.conversationInFlight) {
       interruptAssistant();
     }
     state.utteranceActive = true;
@@ -371,6 +388,20 @@
   }
 
   function interruptAssistant() {
+    captureInterruptedPlayback();
+    const response = state.activeResponse;
+    if (response?.inputText) {
+      const spoken = response.spokenText.trim();
+      state.pendingInterruption = {
+        user_text: response.inputText,
+        assistant_spoken: spoken,
+      };
+      if (response.element?.isConnected) {
+        response.element.textContent = spoken || "…";
+        response.element.classList.remove("streaming");
+        response.element.classList.add("interrupted");
+      }
+    }
     state.audioPlaybackGeneration += 1;
     state.audioPlaybackQueue = Promise.resolve();
     const player = elements["voice-player"];
@@ -382,6 +413,32 @@
     if (state.conversationInFlight) {
       state.conversationAbortController?.abort();
       state.conversationInFlight = false;
+    }
+    state.activeResponse = null;
+    state.activePlayback = null;
+    state.streamingAssistantElement = null;
+  }
+
+  function captureInterruptedPlayback() {
+    const playback = state.activePlayback;
+    if (!playback || playback.committed || !playback.text) {
+      return;
+    }
+    const player = elements["voice-player"];
+    const ratio = Number.isFinite(player.duration) && player.duration > 0
+      ? Math.max(0, Math.min(1, player.currentTime / player.duration))
+      : 0;
+    const length = ratio > 0 ? Math.max(1, Math.floor(playback.text.length * ratio)) : 0;
+    commitPlaybackText(playback, playback.text.slice(0, length));
+  }
+
+  function commitPlaybackText(playback, text) {
+    if (playback.committed) {
+      return;
+    }
+    playback.committed = true;
+    if (text && playback.response) {
+      playback.response.spokenText += text;
     }
   }
 
@@ -459,16 +516,28 @@
 
   async function streamConversation(input) {
     const abortController = new AbortController();
+    const submittedInterruption = state.pendingInterruption;
+    const responseContext = {
+      inputText: input.text || (input.use_pending_audio ? state.pendingTranscript : ""),
+      receivedText: "",
+      spokenText: "",
+      element: null,
+    };
     state.conversationAbortController = abortController;
     state.conversationInFlight = true;
     state.streamingAssistantElement = null;
+    state.activeResponse = responseContext;
     elements["conversation-route"].textContent = "9Bモデルが返答を生成しています…";
     setMicState("processing", "THINKING");
     try {
       const response = await fetch("/api/conversation/stream", {
         method: "POST",
         headers: {"Content-Type": "application/json"},
-        body: JSON.stringify({session_id: state.sessionId, ...input}),
+        body: JSON.stringify({
+          session_id: state.sessionId,
+          ...input,
+          ...(submittedInterruption ? {interrupted_turn: submittedInterruption} : {}),
+        }),
         signal: abortController.signal,
       });
       if (!response.ok) {
@@ -496,9 +565,13 @@
             throw new Error(event.detail || "stream failed");
           }
           if (event.type === "start") {
+            responseContext.inputText = event.input_text || responseContext.inputText;
             state.pendingTranscript = "";
             state.pendingUserElement?.classList.remove("pending");
             state.pendingUserElement = null;
+            if (state.pendingInterruption === submittedInterruption) {
+              state.pendingInterruption = null;
+            }
             if (
               event.backchannel?.text
               && performance.now() - state.lastBackchannelAt >= 1_500
@@ -507,9 +580,13 @@
             }
             elements["trace-id"].textContent = event.trace_id.slice(0, 12);
           } else if (event.type === "text_delta") {
+            responseContext.receivedText += event.text;
             appendStreamingAssistantText(event.text);
           } else if (event.type === "audio") {
-            queueAudioPlayback(event.audio_url, true);
+            queueAudioPlayback(event.audio_url, true, {
+              text: event.text,
+              response: responseContext,
+            });
           } else if (event.type === "done") {
             finalResult = event;
           }
@@ -533,6 +610,9 @@
       if (state.conversationAbortController === abortController) {
         state.conversationAbortController = null;
         state.conversationInFlight = false;
+      }
+      if (state.activeResponse === responseContext) {
+        state.activeResponse = null;
       }
       if (state.micStream && elements["voice-player"].paused) {
         setMicState("listening", "LISTENING");
@@ -591,6 +671,9 @@
       state.streamingAssistantElement.className = "conversation-message assistant streaming";
       elements["conversation-log"].append(state.streamingAssistantElement);
     }
+    if (state.activeResponse) {
+      state.activeResponse.element = state.streamingAssistantElement;
+    }
     state.streamingAssistantElement.textContent += text;
     elements["speech-bubble"].textContent = state.streamingAssistantElement.textContent;
     elements["speech-bubble"].hidden = false;
@@ -638,6 +721,9 @@
     state.voiceCandidateAt = 0;
     state.pendingTranscript = "";
     state.pendingUserElement = null;
+    state.activeResponse = null;
+    state.activePlayback = null;
+    state.pendingInterruption = null;
     state.audioPlaybackGeneration += 1;
     state.audioPlaybackQueue = Promise.resolve();
     if (elements["conversation-button"]) {
@@ -848,50 +934,56 @@
     return playAudioWithOptions(url, {gateMic: true});
   }
 
-  function queueAudioPlayback(url, gateMic) {
+  function queueAudioPlayback(url, gateMic, metadata = null) {
     const generation = state.audioPlaybackGeneration;
     state.audioPlaybackQueue = state.audioPlaybackQueue
       .then(() => {
         if (generation !== state.audioPlaybackGeneration) {
           return undefined;
         }
-        return playAudioWithOptions(url, {gateMic});
+        return playAudioWithOptions(url, {gateMic, metadata});
       })
       .catch((error) => showWarnings([`音声再生に失敗しました: ${error}`]));
     return state.audioPlaybackQueue;
   }
 
-  async function playAudioWithOptions(url, {gateMic}) {
+  async function playAudioWithOptions(url, {gateMic, metadata = null}) {
     await ensureAudioContext();
     const player = elements["voice-player"];
     player.src = `${url}?t=${Date.now()}`;
     state.assistantSpeaking = Boolean(gateMic);
-    if (gateMic) {
-      state.micChunks = [];
-      state.micPreRoll = [];
-      state.voiceCandidateAt = 0;
+    const playback = gateMic && metadata
+      ? {text: metadata.text || "", response: metadata.response || null, committed: false}
+      : null;
+    if (playback) {
+      state.activePlayback = playback;
     }
     if (state.micStream && gateMic) {
       setMicState("assistant", "AI SPEAKING");
     }
     startLipSync();
+    let playbackReason = "error";
     try {
       await player.play();
-      await new Promise((resolve) => {
-        player.addEventListener("ended", resolve, {once: true});
-        player.addEventListener("error", resolve, {once: true});
-        player.addEventListener("pause", resolve, {once: true});
+      playbackReason = await new Promise((resolve) => {
+        player.addEventListener("ended", () => resolve("ended"), {once: true});
+        player.addEventListener("error", () => resolve("error"), {once: true});
+        player.addEventListener("pause", () => resolve("pause"), {once: true});
       });
+      if (playbackReason === "ended" && playback) {
+        commitPlaybackText(playback, playback.text);
+      }
     } finally {
       stopLipSync();
       state.assistantSpeaking = false;
-      if (gateMic) {
-        state.micSuppressedUntil = performance.now() + 500;
-        state.micChunks = [];
-        state.micPreRoll = [];
+      if (gateMic && playbackReason === "ended" && !state.utteranceActive) {
+        state.micSuppressedUntil = performance.now() + 160;
       }
       if (state.micStream && gateMic) {
         setMicState("listening", "LISTENING");
+      }
+      if (state.activePlayback === playback) {
+        state.activePlayback = null;
       }
     }
   }
