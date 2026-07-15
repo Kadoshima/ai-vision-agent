@@ -27,8 +27,9 @@
     abortController: null,
     micStream: null,
     micContext: null,
+    micSource: null,
     micAnalyser: null,
-    micRecorder: null,
+    micProcessor: null,
     micFrame: null,
     micChunks: [],
     micPreRoll: [],
@@ -159,19 +160,15 @@
         video: false,
       });
       state.micContext = new AudioContext();
-      const source = state.micContext.createMediaStreamSource(state.micStream);
+      state.micSource = state.micContext.createMediaStreamSource(state.micStream);
       state.micAnalyser = state.micContext.createAnalyser();
       state.micAnalyser.fftSize = 1024;
       state.micAnalyser.smoothingTimeConstant = 0.2;
-      source.connect(state.micAnalyser);
-
-      const mimeType = selectRecordingMimeType();
-      state.micRecorder = new MediaRecorder(
-        state.micStream,
-        mimeType ? {mimeType, audioBitsPerSecond: 48_000} : undefined,
-      );
-      state.micRecorder.addEventListener("dataavailable", handleMicChunk);
-      state.micRecorder.start(100);
+      state.micProcessor = state.micContext.createScriptProcessor(4096, 1, 1);
+      state.micProcessor.addEventListener("audioprocess", handleMicPcm);
+      state.micSource.connect(state.micAnalyser);
+      state.micSource.connect(state.micProcessor);
+      state.micProcessor.connect(state.micContext.destination);
       elements["conversation-button"].textContent = "マイク会話を停止";
       elements["stop-button"].disabled = false;
       setMicState("listening", "LISTENING");
@@ -183,24 +180,23 @@
     }
   }
 
-  function selectRecordingMimeType() {
-    for (const type of ["audio/webm;codecs=opus", "audio/webm", "audio/mp4", "audio/ogg;codecs=opus"]) {
-      if (MediaRecorder.isTypeSupported(type)) {
-        return type;
-      }
-    }
-    return "";
-  }
-
-  function handleMicChunk(event) {
-    if (!event.data?.size) {
+  function handleMicPcm(event) {
+    const output = event.outputBuffer.getChannelData(0);
+    output.fill(0);
+    const input = event.inputBuffer.getChannelData(0);
+    if (!input.length) {
       return;
     }
+    const chunk = new Float32Array(input);
     if (state.utteranceActive) {
-      state.micChunks.push(event.data);
+      state.micChunks.push(chunk);
     } else {
-      state.micPreRoll.push(event.data);
-      state.micPreRoll = state.micPreRoll.slice(-4);
+      state.micPreRoll.push(chunk);
+      const maximumChunks = Math.max(
+        2,
+        Math.ceil((state.micContext.sampleRate * 0.45) / chunk.length),
+      );
+      state.micPreRoll = state.micPreRoll.slice(-maximumChunks);
     }
   }
 
@@ -263,18 +259,61 @@
     if (!state.utteranceActive) {
       return;
     }
-    state.micRecorder?.requestData();
-    setTimeout(() => {
-      const chunks = state.micChunks.splice(0);
-      state.utteranceActive = false;
-      state.micPreRoll = [];
-      setMicState("listening", "LISTENING");
-      if (!chunks.length) {
-        return;
+    const chunks = state.micChunks.splice(0);
+    state.utteranceActive = false;
+    state.micPreRoll = [];
+    setMicState("listening", "LISTENING");
+    if (!chunks.length || !state.micContext) {
+      return;
+    }
+    sendAudioUtterance(encodePcmWav(chunks, state.micContext.sampleRate));
+  }
+
+  function encodePcmWav(chunks, inputSampleRate) {
+    const totalSamples = chunks.reduce((total, chunk) => total + chunk.length, 0);
+    const pcm = new Float32Array(totalSamples);
+    let offset = 0;
+    for (const chunk of chunks) {
+      pcm.set(chunk, offset);
+      offset += chunk.length;
+    }
+
+    const sampleRate = Math.min(16_000, inputSampleRate);
+    const ratio = inputSampleRate / sampleRate;
+    const outputSamples = Math.max(1, Math.floor(pcm.length / ratio));
+    const wav = new ArrayBuffer(44 + outputSamples * 2);
+    const view = new DataView(wav);
+    writeAscii(view, 0, "RIFF");
+    view.setUint32(4, 36 + outputSamples * 2, true);
+    writeAscii(view, 8, "WAVE");
+    writeAscii(view, 12, "fmt ");
+    view.setUint32(16, 16, true);
+    view.setUint16(20, 1, true);
+    view.setUint16(22, 1, true);
+    view.setUint32(24, sampleRate, true);
+    view.setUint32(28, sampleRate * 2, true);
+    view.setUint16(32, 2, true);
+    view.setUint16(34, 16, true);
+    writeAscii(view, 36, "data");
+    view.setUint32(40, outputSamples * 2, true);
+
+    for (let index = 0; index < outputSamples; index += 1) {
+      const start = Math.floor(index * ratio);
+      const end = Math.max(start + 1, Math.min(pcm.length, Math.floor((index + 1) * ratio)));
+      let sum = 0;
+      for (let sourceIndex = start; sourceIndex < end; sourceIndex += 1) {
+        sum += pcm[sourceIndex];
       }
-      const mimeType = state.micRecorder?.mimeType || chunks[0].type || "audio/webm";
-      sendAudioUtterance(new Blob(chunks, {type: mimeType}));
-    }, 80);
+      const sample = Math.max(-1, Math.min(1, sum / (end - start)));
+      view.setInt16(44 + index * 2, sample < 0 ? sample * 0x8000 : sample * 0x7fff, true);
+    }
+    return new Blob([wav], {type: "audio/wav"});
+  }
+
+  function writeAscii(view, offset, value) {
+    for (let index = 0; index < value.length; index += 1) {
+      view.setUint8(offset + index, value.charCodeAt(index));
+    }
   }
 
   function interruptAssistant() {
@@ -299,7 +338,7 @@
       const query = new URLSearchParams({session_id: state.sessionId});
       const response = await fetch(`/api/conversation/audio?${query}`, {
         method: "POST",
-        headers: {"Content-Type": blob.type || "audio/webm"},
+        headers: {"Content-Type": blob.type || "audio/wav"},
         body: blob,
         signal: abortController.signal,
       });
@@ -400,10 +439,12 @@
   function stopConversation() {
     cancelAnimationFrame(state.micFrame);
     state.micFrame = null;
-    if (state.micRecorder?.state === "recording") {
-      state.micRecorder.stop();
-    }
-    state.micRecorder = null;
+    state.micProcessor?.removeEventListener("audioprocess", handleMicPcm);
+    state.micProcessor?.disconnect();
+    state.micSource?.disconnect();
+    state.micAnalyser?.disconnect();
+    state.micProcessor = null;
+    state.micSource = null;
     for (const track of state.micStream?.getTracks() || []) {
       track.stop();
     }

@@ -4,7 +4,7 @@ Local camera observation and hands-free character conversation runtime.
 
 ## Implementation status
 
-Runtime 0.2.0 is deployed on k3s with:
+Runtime 0.2.1 is deployed on k3s with:
 
 - browser camera capture, scene-change-triggered autonomous observation loop
 - browser microphone capture, voice activity detection, automatic turn ending,
@@ -95,8 +95,8 @@ Text conversation request:
 ```
 
 Audio conversation accepts `audio/webm`, `audio/ogg`, `audio/wav`, `audio/mp4`,
-or `audio/mpeg` as the raw request body. The browser uses MediaRecorder and sends
-the selected supported format directly.
+or `audio/mpeg` as the raw request body. The browser captures PCM, downsamples it
+to 16kHz mono, and sends a complete 16-bit WAV for consistent decoding.
 
 ## Live2D assets
 
@@ -132,7 +132,7 @@ PYTHONPATH=services/ai-vision-agent \
 ```
 
 The current suite contains 22 contract, Runtime, and HTTP server tests. Runtime
-0.2.0 has also passed real-cluster checks for both model routes, Japanese WAV
+0.2.1 has also passed real-cluster checks for both model routes, Japanese WAV
 transcription, VOICEVOX output, and a headless browser check covering Hiyori,
 microphone permission, text conversation, and audio playback.
 
