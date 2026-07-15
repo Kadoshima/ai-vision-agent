@@ -209,7 +209,7 @@ class Action:
         return cls(
             schema_version="agent.action.v1",
             trace_id=trace_id,
-            speech=_string(data.get("speech"), "speech", maximum=240, allow_empty=True),
+            speech=_string(data.get("speech"), "speech", maximum=500, allow_empty=True),
             emotion=_enum(data.get("emotion"), "emotion", EMOTIONS),
             motion=_enum(data.get("motion"), "motion", MOTIONS),
             gaze=_enum(data.get("gaze"), "gaze", GAZES),
@@ -298,7 +298,7 @@ ACTION_SCHEMA: dict[str, Any] = {
         "reason_code",
     ],
     "properties": {
-        "speech": {"type": "string", "maxLength": 240},
+        "speech": {"type": "string", "maxLength": 500},
         "emotion": {"type": "string", "enum": list(EMOTIONS)},
         "motion": {"type": "string", "enum": list(MOTIONS)},
         "gaze": {"type": "string", "enum": list(GAZES)},

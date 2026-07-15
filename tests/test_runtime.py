@@ -2,7 +2,7 @@ import base64
 import unittest
 
 from ai_vision_agent.clients import UpstreamError
-from ai_vision_agent.runtime import AgentRuntime, RequestError, Settings
+from ai_vision_agent.runtime import AgentRuntime, AudioCache, RequestError, Settings
 
 
 JPEG_BASE64 = base64.b64encode(b"\xff\xd8\xff\xd9").decode("ascii")
@@ -57,6 +57,16 @@ class FakeTextOllama(FakeOllama):
         return self.text_responses.pop(0)
 
 
+class FakeStreamingOllama(FakeOllama):
+    def __init__(self, responses: list[list[str]]) -> None:
+        super().__init__([])
+        self.stream_responses = responses
+
+    def chat_text_stream(self, **kwargs):
+        self.calls.append(kwargs)
+        yield from self.stream_responses.pop(0)
+
+
 class FakeVoicevox:
     def __init__(self, *, fail: bool = False) -> None:
         self.fail = fail
@@ -102,6 +112,17 @@ class RuntimeTest(unittest.TestCase):
             "mime_type": "image/jpeg",
             "image_base64": JPEG_BASE64,
         }
+
+    def test_pinned_backchannel_audio_survives_regular_cache_eviction(self) -> None:
+        cache = AudioCache(1)
+        pinned_id = "a" * 32
+        cache.put(pinned_id, b"pinned", pinned=True)
+        cache.put("b" * 32, b"first")
+        cache.put("c" * 32, b"second")
+
+        self.assertEqual(b"pinned", cache.get(pinned_id))
+        self.assertIsNone(cache.get("b" * 32))
+        self.assertEqual(b"second", cache.get("c" * 32))
 
     def test_cycle_refreshes_visual_context_without_tts(self) -> None:
         ollama = FakeOllama([observation()])
@@ -258,9 +279,9 @@ class RuntimeTest(unittest.TestCase):
             runtime.cycle(payload)
         self.assertEqual([], ollama.calls)
 
-    def test_short_conversation_uses_fast_model_and_tts(self) -> None:
-        deep = FakeOllama([])
-        fast = FakeOllama([action("いい調子だよ。今日は何を進めようか？")])
+    def test_conversation_uses_9b_model_and_tts(self) -> None:
+        deep = FakeOllama([action("いい調子だよ。今日は何を進めようか？")])
+        fast = FakeOllama([])
         voicevox = FakeVoicevox()
         runtime = AgentRuntime(
             self.settings(),
@@ -272,11 +293,11 @@ class RuntimeTest(unittest.TestCase):
 
         result = runtime.conversation({"session_id": "talk", "text": "今日の調子はどう？"})
 
-        self.assertEqual("fast", result["route"])
-        self.assertEqual("qwen3.5:2b", result["model"])
+        self.assertEqual("deep", result["route"])
+        self.assertEqual("qwen3.5:9b", result["model"])
         self.assertEqual("いい調子だよ。今日は何を進めようか？", result["action"]["speech"])
-        self.assertEqual(1, len(fast.calls))
-        self.assertEqual([], deep.calls)
+        self.assertEqual(1, len(deep.calls))
+        self.assertEqual([], fast.calls)
         self.assertIsNotNone(result["audio_url"])
 
     def test_visual_question_uses_deep_model_and_cached_observation(self) -> None:
@@ -301,8 +322,8 @@ class RuntimeTest(unittest.TestCase):
         transcriber = FakeTranscriber("こんにちは、元気？")
         runtime = AgentRuntime(
             self.settings(tts_enabled=False),
-            ollama=FakeOllama([]),
-            fast_ollama=FakeOllama([action("元気だよ。話せてうれしい。")]),
+            ollama=FakeOllama([action("元気だよ。話せてうれしい。")] ),
+            fast_ollama=FakeOllama([]),
             voicevox=FakeVoicevox(),
             transcriber=transcriber,
         )
@@ -319,11 +340,11 @@ class RuntimeTest(unittest.TestCase):
 
     def test_duplicate_audio_transcript_is_ignored_before_second_reply(self) -> None:
         transcriber = FakeTranscriber("同じ音声です")
-        fast = FakeOllama([action("一度だけ返事します。")])
+        deep = FakeOllama([action("一度だけ返事します。")])
         runtime = AgentRuntime(
             self.settings(tts_enabled=False),
-            ollama=FakeOllama([]),
-            fast_ollama=fast,
+            ollama=deep,
+            fast_ollama=FakeOllama([]),
             voicevox=FakeVoicevox(),
             transcriber=transcriber,
         )
@@ -342,24 +363,78 @@ class RuntimeTest(unittest.TestCase):
         self.assertEqual("一度だけ返事します。", first["action"]["speech"])
         self.assertTrue(second["ignored"])
         self.assertEqual("duplicate_audio_transcript", second["ignore_reason"])
-        self.assertEqual(1, len(fast.calls))
+        self.assertEqual(1, len(deep.calls))
 
     def test_text_model_receives_role_history_separately_from_latest_turn(self) -> None:
-        fast = FakeTextOllama(["最初の返事です。", "次の話題に答えます。"])
+        deep = FakeTextOllama(["最初の返事です。", "次の話題に答えます。"])
         runtime = AgentRuntime(
             self.settings(tts_enabled=False),
-            ollama=FakeOllama([]),
-            fast_ollama=fast,
+            ollama=deep,
+            fast_ollama=FakeOllama([]),
             voicevox=FakeVoicevox(),
         )
 
         runtime.conversation({"session_id": "role-history", "text": "最初の話題です"})
         runtime.conversation({"session_id": "role-history", "text": "次の話題です"})
 
-        latest_call = fast.calls[-1]
+        latest_call = deep.calls[-1]
         self.assertIn('Latest user utterance: "次の話題です"', latest_call["prompt"])
         self.assertEqual("user", latest_call["history"][0]["role"])
         self.assertEqual("assistant", latest_call["history"][1]["role"])
+
+    def test_audio_chunks_accumulate_before_streamed_9b_reply(self) -> None:
+        transcriber = FakeTranscriber("最初の断片")
+        deep = FakeStreamingOllama([["内容のある", "返答です。", "続きを説明します。"]])
+        fast = FakeOllama([
+            {"choice": "un"},
+            {"choice": "none"},
+            {"choice": "thinking"},
+        ])
+        runtime = AgentRuntime(
+            self.settings(tts_enabled=False),
+            ollama=deep,
+            fast_ollama=fast,
+            voicevox=FakeVoicevox(),
+            transcriber=transcriber,
+        )
+
+        first = runtime.transcribe_audio_chunk(
+            b"first", content_type="audio/wav", session_id="chunk-talk"
+        )
+        transcriber.text = "次の断片"
+        second = runtime.transcribe_audio_chunk(
+            b"second", content_type="audio/wav", session_id="chunk-talk"
+        )
+        events = list(runtime.stream_conversation({
+            "session_id": "chunk-talk",
+            "use_pending_audio": True,
+        }))
+
+        self.assertEqual("最初の断片", first["accumulated_text"])
+        self.assertEqual("最初の断片 次の断片", second["accumulated_text"])
+        self.assertEqual("最初の断片 次の断片", events[0]["input_text"])
+        self.assertEqual("qwen3.5:9b", events[0]["model"])
+        self.assertEqual("thinking", events[0]["backchannel"]["key"])
+        self.assertEqual("内容のある返答です。続きを説明します。", events[-1]["action"]["speech"])
+        self.assertEqual("done", events[-1]["type"])
+        self.assertEqual(1, len(deep.calls))
+        self.assertEqual(3, len(fast.calls))
+
+    def test_sentence_extraction_keeps_incomplete_tail(self) -> None:
+        sentences, remaining = AgentRuntime._extract_complete_sentences(
+            "最初の文です。次も質問ですか？まだ途中"
+        )
+
+        self.assertEqual(["最初の文です。", "次も質問ですか？"], sentences)
+        self.assertEqual("まだ途中", remaining)
+
+    def test_sentence_extraction_emits_long_clause_but_keeps_short_comma(self) -> None:
+        sentences, remaining = AgentRuntime._extract_complete_sentences(
+            "まず、これは十分に長い前置きのまとまりなので、次の話"
+        )
+
+        self.assertEqual(["まず、これは十分に長い前置きのまとまりなので、"], sentences)
+        self.assertEqual("次の話", remaining)
 
     def test_conversation_reply_removes_an_exact_echo_of_user_text(self) -> None:
         cleaned = AgentRuntime._clean_conversation_reply(

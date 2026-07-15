@@ -96,8 +96,22 @@ class ServerTest(unittest.TestCase):
 
         self.assertEqual(200, status)
         self.assertEqual("『テスト会話』と聞こえました。", result["action"]["speech"])
-        self.assertEqual("fast", result["route"])
+        self.assertEqual("deep", result["route"])
         self.assertEqual("no-store", headers["Cache-Control"])
+
+    def test_mock_conversation_stream_is_ndjson(self) -> None:
+        status, headers, raw = self.harness.request(
+            "POST",
+            "/api/conversation/stream",
+            {"session_id": "browser-stream", "text": "ストリームのテスト"},
+        )
+        events = [json.loads(line) for line in raw.splitlines()]
+
+        self.assertEqual(200, status)
+        self.assertIn("application/x-ndjson", headers["Content-Type"])
+        self.assertEqual("start", events[0]["type"])
+        self.assertEqual("text_delta", events[1]["type"])
+        self.assertEqual("done", events[-1]["type"])
 
     def test_live2d_traversal_is_not_served(self) -> None:
         status, _, _ = self.harness.request("GET", "/live2d/../../README.md")

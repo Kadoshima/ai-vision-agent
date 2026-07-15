@@ -30,6 +30,7 @@ def make_handler(
 ) -> type[BaseHTTPRequestHandler]:
     class Handler(BaseHTTPRequestHandler):
         server_version = "AIVisionAgent/0.1"
+        protocol_version = "HTTP/1.1"
 
         def do_GET(self) -> None:  # noqa: N802
             parsed = urlparse(self.path)
@@ -83,6 +84,10 @@ def make_handler(
                     payload = self._read_json()
                     self._send_json(HTTPStatus.OK, runtime.conversation(payload))
                     return
+                if parsed.path == "/api/conversation/stream":
+                    payload = self._read_json()
+                    self._send_ndjson(runtime.stream_conversation(payload))
+                    return
                 if parsed.path == "/api/conversation/audio":
                     query = parse_qs(parsed.query)
                     session_id = query.get("session_id", ["default"])[0]
@@ -91,6 +96,20 @@ def make_handler(
                     self._send_json(
                         HTTPStatus.OK,
                         runtime.transcribe_and_converse(
+                            audio,
+                            content_type=content_type,
+                            session_id=session_id,
+                        ),
+                    )
+                    return
+                if parsed.path == "/api/conversation/audio/chunk":
+                    query = parse_qs(parsed.query)
+                    session_id = query.get("session_id", ["default"])[0]
+                    content_type = self.headers.get("Content-Type", "application/octet-stream")
+                    audio = self._read_bytes(maximum=runtime.settings.max_audio_bytes)
+                    self._send_json(
+                        HTTPStatus.OK,
+                        runtime.transcribe_audio_chunk(
                             audio,
                             content_type=content_type,
                             session_id=session_id,
@@ -174,6 +193,40 @@ def make_handler(
         def _send_json(self, status: HTTPStatus, payload: Any) -> None:
             raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
             self._send_bytes(status, raw, "application/json; charset=utf-8", cache_control="no-store")
+
+        def _send_ndjson(self, events: Any) -> None:
+            iterator = iter(events)
+            first = next(iterator)
+            self.send_response(HTTPStatus.OK)
+            self._security_headers()
+            self.send_header("Content-Type", "application/x-ndjson; charset=utf-8")
+            self.send_header("Cache-Control", "no-store, no-transform")
+            self.send_header("Transfer-Encoding", "chunked")
+            self.send_header("X-Accel-Buffering", "no")
+            self.end_headers()
+
+            def write_event(event: Any) -> None:
+                raw = json.dumps(event, ensure_ascii=False, separators=(",", ":")).encode("utf-8") + b"\n"
+                self.wfile.write(f"{len(raw):X}\r\n".encode("ascii"))
+                self.wfile.write(raw)
+                self.wfile.write(b"\r\n")
+                self.wfile.flush()
+
+            try:
+                write_event(first)
+                for event in iterator:
+                    write_event(event)
+            except (BrokenPipeError, ConnectionResetError):
+                self.close_connection = True
+                return
+            except Exception as exc:
+                try:
+                    write_event({"type": "error", "detail": str(exc)})
+                except (BrokenPipeError, ConnectionResetError):
+                    self.close_connection = True
+                    return
+            self.wfile.write(b"0\r\n\r\n")
+            self.wfile.flush()
 
         def _send_bytes(
             self,

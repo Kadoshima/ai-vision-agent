@@ -17,7 +17,7 @@
   "properties": {
     "speech": {
       "type": "string",
-      "maxLength": 240
+      "maxLength": 500
     },
     "emotion": {
       "type": "string",

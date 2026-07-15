@@ -7,6 +7,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
+from collections.abc import Iterator
 from typing import Any
 
 
@@ -169,6 +170,71 @@ class OllamaClient:
         if not text:
             raise UpstreamError("model returned an empty text response")
         return text
+
+    def chat_text_stream(
+        self,
+        *,
+        system: str,
+        prompt: str,
+        history: list[dict[str, str]] | None = None,
+        temperature: float = 0.3,
+    ) -> Iterator[str]:
+        """Yield Ollama response text as soon as each streamed chunk arrives."""
+        messages: list[dict[str, str]] = [{"role": "system", "content": system}]
+        for item in history or []:
+            role = item.get("role")
+            content = item.get("content")
+            if role in {"user", "assistant"} and isinstance(content, str) and content.strip():
+                messages.append({"role": role, "content": content.strip()})
+        messages.append({"role": "user", "content": prompt})
+        payload = {
+            "model": self.model,
+            "messages": messages,
+            "stream": True,
+            "think": False,
+            "keep_alive": self.keep_alive,
+            "options": {
+                "temperature": temperature,
+                "num_ctx": self.num_ctx,
+            },
+        }
+        body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        request = urllib.request.Request(
+            f"{self.base_url}/api/chat",
+            data=body,
+            headers={"Accept": "application/x-ndjson", "Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=self.timeout_seconds) as response:
+                received = False
+                for raw_line in response:
+                    if not raw_line.strip():
+                        continue
+                    try:
+                        item = json.loads(raw_line)
+                    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                        raise UpstreamError("Ollama stream returned invalid NDJSON") from exc
+                    if not isinstance(item, dict):
+                        raise UpstreamError("Ollama stream item must be an object")
+                    if item.get("error"):
+                        raise UpstreamError(f"Ollama stream failed: {item['error']}")
+                    message = item.get("message")
+                    content = message.get("content") if isinstance(message, dict) else None
+                    if isinstance(content, str) and content:
+                        received = True
+                        yield content
+                if not received:
+                    raise UpstreamError("model returned an empty text stream")
+        except urllib.error.HTTPError as exc:
+            detail = exc.read(2_048).decode("utf-8", errors="replace").strip()
+            raise UpstreamError(
+                f"{self.base_url}/api/chat returned HTTP {exc.code}: {detail}"
+            ) from exc
+        except UpstreamError:
+            raise
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            raise UpstreamError(f"{self.base_url}/api/chat stream failed: {exc}") from exc
 
     def status(self) -> dict[str, Any]:
         version = _json_request(f"{self.base_url}/api/version", timeout=min(self.timeout_seconds, 5.0))

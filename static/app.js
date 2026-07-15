@@ -42,6 +42,14 @@
     assistantSpeaking: false,
     conversationInFlight: false,
     conversationAbortController: null,
+    audioChunkQueue: Promise.resolve(),
+    audioPlaybackQueue: Promise.resolve(),
+    audioPlaybackGeneration: 0,
+    turnCommitTimer: null,
+    pendingTranscript: "",
+    pendingUserElement: null,
+    streamingAssistantElement: null,
+    lastBackchannelAt: 0,
   };
 
   document.addEventListener("DOMContentLoaded", initialize);
@@ -270,9 +278,10 @@
         if (voiced) {
           state.lastVoiceAt = now;
         }
-        const longEnough = now - state.utteranceStartedAt >= 550;
-        const ended = longEnough && now - state.lastVoiceAt >= 1_250;
-        const tooLong = now - state.utteranceStartedAt >= 20_000;
+        const chunkSilence = state.config?.stt_chunk_silence_ms || 550;
+        const longEnough = now - state.utteranceStartedAt >= 350;
+        const ended = longEnough && now - state.lastVoiceAt >= chunkSilence;
+        const tooLong = now - state.utteranceStartedAt >= 6_000;
         if (ended || tooLong) {
           finishUtterance();
         }
@@ -283,13 +292,18 @@
   }
 
   function beginUtterance(now) {
+    clearTimeout(state.turnCommitTimer);
+    state.turnCommitTimer = null;
+    if (state.assistantSpeaking) {
+      interruptAssistant();
+    }
     state.utteranceActive = true;
     state.utteranceStartedAt = now;
     state.lastVoiceAt = now;
     state.micChunks = state.micPreRoll.splice(0);
     state.voiceCandidateAt = 0;
     setMicState("speaking", "HEARING YOU");
-    elements["conversation-route"].textContent = "話し終わりを検出中…";
+    elements["conversation-route"].textContent = "音声を短い区間で認識しています…";
   }
 
   function finishUtterance() {
@@ -299,11 +313,14 @@
     const chunks = state.micChunks.splice(0);
     state.utteranceActive = false;
     state.micPreRoll = [];
-    setMicState("processing", "THINKING");
+    setMicState("listening", "LISTENING");
     if (!chunks.length || !state.micContext) {
       return;
     }
-    sendAudioUtterance(encodePcmWav(chunks, state.micContext.sampleRate));
+    queueAudioChunk(encodePcmWav(chunks, state.micContext.sampleRate));
+    const chunkSilence = state.config?.stt_chunk_silence_ms || 550;
+    const commitSilence = state.config?.turn_commit_silence_ms || 1_300;
+    scheduleTurnCommit(Math.max(250, commitSilence - chunkSilence));
   }
 
   function encodePcmWav(chunks, inputSampleRate) {
@@ -354,6 +371,8 @@
   }
 
   function interruptAssistant() {
+    state.audioPlaybackGeneration += 1;
+    state.audioPlaybackQueue = Promise.resolve();
     const player = elements["voice-player"];
     if (!player.paused) {
       player.pause();
@@ -366,49 +385,63 @@
     }
   }
 
-  async function sendAudioUtterance(blob) {
-    const abortController = new AbortController();
-    state.conversationAbortController = abortController;
-    state.conversationInFlight = true;
-    elements["conversation-route"].textContent = "音声を認識しています…";
-    try {
-      const query = new URLSearchParams({session_id: state.sessionId});
-      const response = await fetch(`/api/conversation/audio?${query}`, {
-        method: "POST",
-        headers: {"Content-Type": blob.type || "audio/wav"},
-        body: blob,
-        signal: abortController.signal,
+  function queueAudioChunk(blob) {
+    state.audioChunkQueue = state.audioChunkQueue
+      .then(() => sendAudioChunk(blob))
+      .catch((error) => {
+        showWarnings([`音声断片の認識に失敗しました: ${error}`]);
       });
-      const result = await response.json();
-      if (!response.ok) {
-        throw new Error(result.detail || result.error || `HTTP ${response.status}`);
+  }
+
+  async function sendAudioChunk(blob) {
+    elements["conversation-route"].textContent = "音声断片を認識しています…";
+    const query = new URLSearchParams({session_id: state.sessionId});
+    const response = await fetch(`/api/conversation/audio/chunk?${query}`, {
+      method: "POST",
+      headers: {"Content-Type": blob.type || "audio/wav"},
+      body: blob,
+    });
+    const result = await response.json();
+    if (!response.ok) {
+      throw new Error(result.detail || result.error || `HTTP ${response.status}`);
+    }
+    if (result.ignored) {
+      elements["conversation-route"].textContent = "次の発話を待っています…";
+      return;
+    }
+    state.pendingTranscript = result.accumulated_text || result.input_text;
+    upsertPendingUserMessage(state.pendingTranscript);
+    elements["conversation-route"].textContent =
+      `逐次STT ${result.timings_ms?.stt ?? "-"}ms / 相槌 ${result.model}`;
+    const backchannel = result.backchannel;
+    if (backchannel?.text && !state.utteranceActive) {
+      showBackchannel(backchannel);
+    }
+  }
+
+  function scheduleTurnCommit(delayMs) {
+    clearTimeout(state.turnCommitTimer);
+    state.turnCommitTimer = setTimeout(async () => {
+      state.turnCommitTimer = null;
+      await state.audioChunkQueue;
+      if (!state.utteranceActive && state.pendingTranscript && !state.conversationInFlight) {
+        await streamConversation({use_pending_audio: true});
       }
-      if (result.ignored) {
-        elements["conversation-route"].textContent = "重複した音声入力を無視しました";
-        return;
-      }
-      const transcript = result.transcript?.text || result.input_text;
-      appendConversationMessage("user", transcript);
-      renderConversationResult(result);
-      await performAction(result.action, result.audio_url);
-    } catch (error) {
-      if (error.name !== "AbortError") {
-        if (String(error).includes("speech was not detected")) {
-          showWarnings([]);
-          elements["conversation-route"].textContent = "声を拾えませんでした。少し長めに話してください";
-        } else {
-          showWarnings([`会話に失敗しました: ${error}`]);
-          elements["conversation-route"].textContent = "認識に失敗しました。もう一度話してください";
-        }
-      }
-    } finally {
-      if (state.conversationAbortController === abortController) {
-        state.conversationAbortController = null;
-        state.conversationInFlight = false;
-      }
-      if (state.micStream && elements["voice-player"].paused) {
-        setMicState("listening", "LISTENING");
-      }
+    }, delayMs);
+  }
+
+  function showBackchannel(backchannel) {
+    state.lastBackchannelAt = performance.now();
+    elements["speech-bubble"].textContent = backchannel.text;
+    elements["speech-bubble"].hidden = false;
+    window.AIVisionLive2D?.applyAction({
+      speech: backchannel.text,
+      emotion: "neutral",
+      motion: "nod",
+      gaze: "camera",
+    });
+    if (backchannel.audio_url) {
+      queueAudioPlayback(backchannel.audio_url, false);
     }
   }
 
@@ -421,39 +454,104 @@
     elements["conversation-input"].value = "";
     appendConversationMessage("user", text);
     interruptAssistant();
+    await streamConversation({text});
+  }
+
+  async function streamConversation(input) {
     const abortController = new AbortController();
     state.conversationAbortController = abortController;
     state.conversationInFlight = true;
-    elements["conversation-route"].textContent = "返答を考えています…";
+    state.streamingAssistantElement = null;
+    elements["conversation-route"].textContent = "9Bモデルが返答を生成しています…";
+    setMicState("processing", "THINKING");
     try {
-      const response = await fetch("/api/conversation", {
+      const response = await fetch("/api/conversation/stream", {
         method: "POST",
         headers: {"Content-Type": "application/json"},
-        body: JSON.stringify({session_id: state.sessionId, text}),
+        body: JSON.stringify({session_id: state.sessionId, ...input}),
         signal: abortController.signal,
       });
-      const result = await response.json();
       if (!response.ok) {
+        const result = await response.json();
         throw new Error(result.detail || result.error || `HTTP ${response.status}`);
       }
-      renderConversationResult(result);
-      await performAction(result.action, result.audio_url);
+      if (!response.body) {
+        throw new Error("streaming response body is unavailable");
+      }
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+      let finalResult = null;
+      while (true) {
+        const {value, done} = await reader.read();
+        buffer += decoder.decode(value || new Uint8Array(), {stream: !done});
+        const lines = buffer.split("\n");
+        buffer = lines.pop() || "";
+        for (const line of lines) {
+          if (!line.trim()) {
+            continue;
+          }
+          const event = JSON.parse(line);
+          if (event.type === "error") {
+            throw new Error(event.detail || "stream failed");
+          }
+          if (event.type === "start") {
+            state.pendingTranscript = "";
+            state.pendingUserElement?.classList.remove("pending");
+            state.pendingUserElement = null;
+            if (
+              event.backchannel?.text
+              && performance.now() - state.lastBackchannelAt >= 1_500
+            ) {
+              showBackchannel(event.backchannel);
+            }
+            elements["trace-id"].textContent = event.trace_id.slice(0, 12);
+          } else if (event.type === "text_delta") {
+            appendStreamingAssistantText(event.text);
+          } else if (event.type === "audio") {
+            queueAudioPlayback(event.audio_url, true);
+          } else if (event.type === "done") {
+            finalResult = event;
+          }
+        }
+        if (done) {
+          break;
+        }
+      }
+      if (finalResult) {
+        finalizeStreamingAssistant(finalResult.action.speech);
+        renderConversationResult(finalResult, false);
+        await performAction(finalResult.action, null);
+      }
+      await state.audioPlaybackQueue;
     } catch (error) {
       if (error.name !== "AbortError") {
         showWarnings([`会話に失敗しました: ${error}`]);
+        elements["conversation-route"].textContent = "会話ストリームに失敗しました";
       }
     } finally {
       if (state.conversationAbortController === abortController) {
         state.conversationAbortController = null;
         state.conversationInFlight = false;
       }
+      if (state.micStream && elements["voice-player"].paused) {
+        setMicState("listening", "LISTENING");
+      }
     }
   }
 
-  function renderConversationResult(result) {
-    appendConversationMessage("assistant", result.action.speech);
-    elements["conversation-route"].textContent =
-      `${result.route === "fast" ? "軽量" : "中量"}モデル ${result.model} / ${result.timings_ms.total}ms`;
+  function renderConversationResult(result, appendMessage = true) {
+    if (appendMessage) {
+      appendConversationMessage("assistant", result.action.speech);
+    }
+    const firstToken = result.timings_ms.first_token;
+    const firstAudio = result.timings_ms.first_audio;
+    elements["conversation-route"].textContent = [
+      `会話 ${result.model}`,
+      firstToken == null ? null : `初字 ${firstToken}ms`,
+      firstAudio == null ? null : `初音声 ${firstAudio}ms`,
+      `完了 ${result.timings_ms.total}ms`,
+    ].filter(Boolean).join(" / ");
     elements["trace-id"].textContent = result.trace_id.slice(0, 12);
     elements.latency.textContent = `${result.timings_ms.total} ms`;
     elements["action-speech"].textContent = result.action.speech;
@@ -475,12 +573,48 @@
     elements["conversation-log"].scrollTop = elements["conversation-log"].scrollHeight;
   }
 
+  function upsertPendingUserMessage(text) {
+    if (!state.pendingUserElement?.isConnected) {
+      elements["conversation-log"].querySelector(".conversation-empty")?.remove();
+      state.pendingUserElement = document.createElement("p");
+      state.pendingUserElement.className = "conversation-message user pending";
+      elements["conversation-log"].append(state.pendingUserElement);
+    }
+    state.pendingUserElement.textContent = text;
+    elements["conversation-log"].scrollTop = elements["conversation-log"].scrollHeight;
+  }
+
+  function appendStreamingAssistantText(text) {
+    if (!state.streamingAssistantElement?.isConnected) {
+      elements["conversation-log"].querySelector(".conversation-empty")?.remove();
+      state.streamingAssistantElement = document.createElement("p");
+      state.streamingAssistantElement.className = "conversation-message assistant streaming";
+      elements["conversation-log"].append(state.streamingAssistantElement);
+    }
+    state.streamingAssistantElement.textContent += text;
+    elements["speech-bubble"].textContent = state.streamingAssistantElement.textContent;
+    elements["speech-bubble"].hidden = false;
+    elements["conversation-log"].scrollTop = elements["conversation-log"].scrollHeight;
+  }
+
+  function finalizeStreamingAssistant(text) {
+    if (!state.streamingAssistantElement?.isConnected) {
+      appendConversationMessage("assistant", text);
+      return;
+    }
+    state.streamingAssistantElement.textContent = text;
+    state.streamingAssistantElement.classList.remove("streaming");
+    state.streamingAssistantElement = null;
+  }
+
   function setMicState(stateName, label) {
     elements["mic-led"].dataset.state = stateName;
     elements["mic-state"].textContent = label;
   }
 
   function stopConversation() {
+    clearTimeout(state.turnCommitTimer);
+    state.turnCommitTimer = null;
     cancelAnimationFrame(state.micFrame);
     state.micFrame = null;
     state.micProcessor?.removeEventListener("audioprocess", handleMicPcm);
@@ -502,6 +636,10 @@
     state.assistantSpeaking = false;
     state.micSuppressedUntil = 0;
     state.voiceCandidateAt = 0;
+    state.pendingTranscript = "";
+    state.pendingUserElement = null;
+    state.audioPlaybackGeneration += 1;
+    state.audioPlaybackQueue = Promise.resolve();
     if (elements["conversation-button"]) {
       elements["conversation-button"].textContent = "マイク会話を開始";
       setMicState("off", "MIC OFF");
@@ -707,14 +845,33 @@
   }
 
   async function playAudio(url) {
+    return playAudioWithOptions(url, {gateMic: true});
+  }
+
+  function queueAudioPlayback(url, gateMic) {
+    const generation = state.audioPlaybackGeneration;
+    state.audioPlaybackQueue = state.audioPlaybackQueue
+      .then(() => {
+        if (generation !== state.audioPlaybackGeneration) {
+          return undefined;
+        }
+        return playAudioWithOptions(url, {gateMic});
+      })
+      .catch((error) => showWarnings([`音声再生に失敗しました: ${error}`]));
+    return state.audioPlaybackQueue;
+  }
+
+  async function playAudioWithOptions(url, {gateMic}) {
     await ensureAudioContext();
     const player = elements["voice-player"];
     player.src = `${url}?t=${Date.now()}`;
-    state.assistantSpeaking = true;
-    state.micChunks = [];
-    state.micPreRoll = [];
-    state.voiceCandidateAt = 0;
-    if (state.micStream) {
+    state.assistantSpeaking = Boolean(gateMic);
+    if (gateMic) {
+      state.micChunks = [];
+      state.micPreRoll = [];
+      state.voiceCandidateAt = 0;
+    }
+    if (state.micStream && gateMic) {
       setMicState("assistant", "AI SPEAKING");
     }
     startLipSync();
@@ -728,10 +885,12 @@
     } finally {
       stopLipSync();
       state.assistantSpeaking = false;
-      state.micSuppressedUntil = performance.now() + 800;
-      state.micChunks = [];
-      state.micPreRoll = [];
-      if (state.micStream) {
+      if (gateMic) {
+        state.micSuppressedUntil = performance.now() + 500;
+        state.micChunks = [];
+        state.micPreRoll = [];
+      }
+      if (state.micStream && gateMic) {
         setMicState("listening", "LISTENING");
       }
     }
