@@ -124,6 +124,42 @@ class RuntimeTest(unittest.TestCase):
         self.assertIsNone(result["audio_url"])
         self.assertEqual(1, len(result["warnings"]))
 
+    def test_always_speak_uses_observation_summary_when_model_is_silent(self) -> None:
+        voicevox = FakeVoicevox()
+        runtime = AgentRuntime(
+            self.settings(always_speak=True),
+            ollama=FakeOllama([observation("机の上にノートPCがある"), action("")]),
+            voicevox=voicevox,
+        )
+
+        result = runtime.cycle(self.payload())
+
+        self.assertEqual(
+            "今の様子を確認しました。机の上にノートPCがある",
+            result["action"]["speech"],
+        )
+        self.assertEqual("speech_test_fallback", result["action"]["reason_code"])
+        self.assertEqual(result["action"]["speech"], voicevox.calls[0]["text"])
+        self.assertIsNotNone(result["audio_url"])
+
+    def test_always_speak_does_not_suppress_repeated_speech(self) -> None:
+        ollama = FakeOllama([
+            observation(),
+            action("同じ状況を確認しました。"),
+            observation(),
+            action("同じ状況を確認しました。"),
+        ])
+        voicevox = FakeVoicevox()
+        runtime = AgentRuntime(self.settings(always_speak=True), ollama=ollama, voicevox=voicevox)
+
+        first = runtime.cycle(self.payload())
+        second = runtime.cycle(self.payload())
+
+        self.assertEqual("同じ状況を確認しました。", first["action"]["speech"])
+        self.assertEqual("同じ状況を確認しました。", second["action"]["speech"])
+        self.assertEqual(2, len(voicevox.calls))
+
+
     def test_observation_prompt_requires_qwen35_typed_contract(self) -> None:
         prompt = AgentRuntime._observation_prompt()
 
@@ -144,6 +180,14 @@ class RuntimeTest(unittest.TestCase):
         self.assertIn("reason_codeの8キー", prompt)
         self.assertIn("styleはnormal, cheerful, calm", prompt)
         self.assertIn("dialogueなど別名キー", prompt)
+
+        test_prompt = AgentRuntime(
+            self.settings(always_speak=True),
+            ollama=FakeOllama([]),
+            voicevox=FakeVoicevox(),
+        )._decision_system_prompt()
+        self.assertIn("動作確認モード", test_prompt)
+        self.assertIn("speechを空文字列にしない", test_prompt)
 
     def test_invalid_image_is_rejected_before_inference(self) -> None:
         ollama = FakeOllama([])

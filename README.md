@@ -10,10 +10,11 @@ Implemented and locally verified:
 - separate Ollama observation and decision calls with strict JSON schemas
 - bounded in-memory session history, repetition suppression, and WAV cache
 - VOICEVOX synthesis with visual-only degradation when TTS is unavailable
+- optional always-speak test mode with an Observation-summary fallback
 - Live2D action adapter and Web Audio lip sync
 - health, readiness, status, and Prometheus-format metrics endpoints
 
-The checked-in fallback avatar works without external assets. Runtime 0.1.3 is
+The checked-in fallback avatar works without external assets. Runtime 0.1.4 is
 deployed on k3s and has completed a real qwen3.5:9b multimodal
 observation/decision cycle and
 a VOICEVOX synthesis check. The deployment also renders the official Mark-kun
@@ -71,6 +72,7 @@ Important environment variables:
 | `AI_VISION_VOICEVOX_URL` | `http://voicevox:50021` |
 | `AI_VISION_VOICEVOX_SPEAKER` | `3` |
 | `AI_VISION_TTS_ENABLED` | `true` |
+| `AI_VISION_ALWAYS_SPEAK` | `false`; make every successful cycle speak for testing |
 | `AI_VISION_MOCK_MODE` | `false` |
 | `AI_VISION_PERSONA` | Built-in short Japanese laboratory persona |
 | `AI_VISION_LIVE2D_DIR` | `/live2d` |
@@ -139,8 +141,8 @@ From the repository root:
 PYTHONPATH=services/ai-vision-agent python3 -m unittest discover -s services/ai-vision-agent/tests -v
 ```
 
-The current suite contains 14 contract, Runtime, and HTTP server tests. The
-container image `kimlab/ai-vision-agent:0.1.3` has also passed a mock-mode smoke
+The current suite contains 16 contract, Runtime, and HTTP server tests. The
+container image `kimlab/ai-vision-agent:0.1.4` has also passed a mock-mode smoke
 test for `/healthz` and `/api/cycle`.
 
 ## Current Limitations
