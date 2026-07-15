@@ -25,6 +25,19 @@
     audioSource: null,
     lipSyncFrame: null,
     abortController: null,
+    micStream: null,
+    micContext: null,
+    micAnalyser: null,
+    micRecorder: null,
+    micFrame: null,
+    micChunks: [],
+    micPreRoll: [],
+    utteranceActive: false,
+    utteranceStartedAt: 0,
+    lastVoiceAt: 0,
+    voiceCandidateAt: 0,
+    conversationInFlight: false,
+    conversationAbortController: null,
   };
 
   document.addEventListener("DOMContentLoaded", initialize);
@@ -37,6 +50,8 @@
       "confidence", "event-list", "observation-json", "action-speech", "reason-code", "action-tags",
       "action-json", "warning-card", "warning-list", "character-stage", "avatar-mouth",
       "speech-bubble", "voice-player",
+      "conversation-button", "mic-led", "mic-state", "conversation-route", "conversation-log",
+      "conversation-form", "conversation-input", "fast-model-name",
     ]) {
       elements[id] = document.getElementById(id);
     }
@@ -45,6 +60,8 @@
     elements["agent-button"].addEventListener("click", startAgent);
     elements["observe-button"].addEventListener("click", () => runCycle(true));
     elements["stop-button"].addEventListener("click", stopAll);
+    elements["conversation-button"].addEventListener("click", toggleConversation);
+    elements["conversation-form"].addEventListener("submit", handleConversationSubmit);
     document.addEventListener("ai-vision-live2d-ready", updateLive2DStatus);
     document.addEventListener("ai-vision-live2d-error", handleLive2DError);
     document.addEventListener("visibilitychange", () => {
@@ -66,6 +83,7 @@
       state.config = await configResponse.json();
       const status = await statusResponse.json();
       elements["model-name"].textContent = state.config.model || "unknown";
+      elements["fast-model-name"].textContent = state.config.fast_model || "unknown";
       elements["runtime-status"].dataset.state = status.ok ? "ok" : "error";
       elements["runtime-status-text"].textContent = status.ok ? "Runtime ready" : "Runtime degraded";
       if (!status.ok) {
@@ -120,10 +138,295 @@
     await runCycle(true);
   }
 
+  async function toggleConversation() {
+    if (state.micStream) {
+      stopConversation();
+      return;
+    }
+    if (!state.config?.stt_enabled) {
+      showWarnings(["サーバー側の音声認識が無効です。テキスト入力は利用できます。"]);
+      return;
+    }
+    try {
+      await ensureAudioContext();
+      state.micStream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+          channelCount: 1,
+        },
+        video: false,
+      });
+      state.micContext = new AudioContext();
+      const source = state.micContext.createMediaStreamSource(state.micStream);
+      state.micAnalyser = state.micContext.createAnalyser();
+      state.micAnalyser.fftSize = 1024;
+      state.micAnalyser.smoothingTimeConstant = 0.2;
+      source.connect(state.micAnalyser);
+
+      const mimeType = selectRecordingMimeType();
+      state.micRecorder = new MediaRecorder(
+        state.micStream,
+        mimeType ? {mimeType, audioBitsPerSecond: 48_000} : undefined,
+      );
+      state.micRecorder.addEventListener("dataavailable", handleMicChunk);
+      state.micRecorder.start(100);
+      elements["conversation-button"].textContent = "マイク会話を停止";
+      elements["stop-button"].disabled = false;
+      setMicState("listening", "LISTENING");
+      elements["conversation-route"].textContent = "発話を待っています";
+      monitorMicrophone();
+    } catch (error) {
+      stopConversation();
+      showWarnings([`マイクを開始できません: ${error}`]);
+    }
+  }
+
+  function selectRecordingMimeType() {
+    for (const type of ["audio/webm;codecs=opus", "audio/webm", "audio/mp4", "audio/ogg;codecs=opus"]) {
+      if (MediaRecorder.isTypeSupported(type)) {
+        return type;
+      }
+    }
+    return "";
+  }
+
+  function handleMicChunk(event) {
+    if (!event.data?.size) {
+      return;
+    }
+    if (state.utteranceActive) {
+      state.micChunks.push(event.data);
+    } else {
+      state.micPreRoll.push(event.data);
+      state.micPreRoll = state.micPreRoll.slice(-4);
+    }
+  }
+
+  function monitorMicrophone() {
+    cancelAnimationFrame(state.micFrame);
+    if (!state.micAnalyser) {
+      return;
+    }
+    const samples = new Float32Array(state.micAnalyser.fftSize);
+    const tick = () => {
+      if (!state.micAnalyser) {
+        return;
+      }
+      state.micAnalyser.getFloatTimeDomainData(samples);
+      let energy = 0;
+      for (const value of samples) {
+        energy += value * value;
+      }
+      const rms = Math.sqrt(energy / samples.length);
+      const now = performance.now();
+      const voiced = rms >= 0.022;
+
+      if (!state.utteranceActive && voiced) {
+        state.voiceCandidateAt ||= now;
+        if (now - state.voiceCandidateAt >= 110) {
+          beginUtterance(now);
+        }
+      } else if (!voiced) {
+        state.voiceCandidateAt = 0;
+      }
+
+      if (state.utteranceActive) {
+        if (voiced) {
+          state.lastVoiceAt = now;
+        }
+        const longEnough = now - state.utteranceStartedAt >= 350;
+        const ended = longEnough && now - state.lastVoiceAt >= 780;
+        const tooLong = now - state.utteranceStartedAt >= 12_000;
+        if (ended || tooLong) {
+          finishUtterance();
+        }
+      }
+      state.micFrame = requestAnimationFrame(tick);
+    };
+    tick();
+  }
+
+  function beginUtterance(now) {
+    state.utteranceActive = true;
+    state.utteranceStartedAt = now;
+    state.lastVoiceAt = now;
+    state.micChunks = state.micPreRoll.splice(0);
+    state.voiceCandidateAt = 0;
+    interruptAssistant();
+    setMicState("speaking", "HEARING YOU");
+    elements["conversation-route"].textContent = "話し終わりを検出中…";
+  }
+
+  function finishUtterance() {
+    if (!state.utteranceActive) {
+      return;
+    }
+    state.micRecorder?.requestData();
+    setTimeout(() => {
+      const chunks = state.micChunks.splice(0);
+      state.utteranceActive = false;
+      state.micPreRoll = [];
+      setMicState("listening", "LISTENING");
+      if (!chunks.length) {
+        return;
+      }
+      const mimeType = state.micRecorder?.mimeType || chunks[0].type || "audio/webm";
+      sendAudioUtterance(new Blob(chunks, {type: mimeType}));
+    }, 80);
+  }
+
+  function interruptAssistant() {
+    const player = elements["voice-player"];
+    if (!player.paused) {
+      player.pause();
+      player.currentTime = 0;
+      stopLipSync();
+    }
+    if (state.conversationInFlight) {
+      state.conversationAbortController?.abort();
+      state.conversationInFlight = false;
+    }
+  }
+
+  async function sendAudioUtterance(blob) {
+    const abortController = new AbortController();
+    state.conversationAbortController = abortController;
+    state.conversationInFlight = true;
+    elements["conversation-route"].textContent = "音声を認識しています…";
+    try {
+      const query = new URLSearchParams({session_id: state.sessionId});
+      const response = await fetch(`/api/conversation/audio?${query}`, {
+        method: "POST",
+        headers: {"Content-Type": blob.type || "audio/webm"},
+        body: blob,
+        signal: abortController.signal,
+      });
+      const result = await response.json();
+      if (!response.ok) {
+        throw new Error(result.detail || result.error || `HTTP ${response.status}`);
+      }
+      const transcript = result.transcript?.text || result.input_text;
+      appendConversationMessage("user", transcript);
+      state.conversationInFlight = false;
+      renderConversationResult(result);
+      await performAction(result.action, result.audio_url);
+    } catch (error) {
+      if (error.name !== "AbortError") {
+        showWarnings([`会話に失敗しました: ${error}`]);
+        elements["conversation-route"].textContent = "認識に失敗しました。もう一度話してください";
+      }
+    } finally {
+      if (state.conversationAbortController === abortController) {
+        state.conversationAbortController = null;
+      }
+      state.conversationInFlight = false;
+      if (state.micStream && elements["voice-player"].paused) {
+        setMicState("listening", "LISTENING");
+      }
+    }
+  }
+
+  async function handleConversationSubmit(event) {
+    event.preventDefault();
+    const text = elements["conversation-input"].value.trim();
+    if (!text) {
+      return;
+    }
+    elements["conversation-input"].value = "";
+    appendConversationMessage("user", text);
+    interruptAssistant();
+    const abortController = new AbortController();
+    state.conversationAbortController = abortController;
+    state.conversationInFlight = true;
+    elements["conversation-route"].textContent = "返答を考えています…";
+    try {
+      const response = await fetch("/api/conversation", {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({session_id: state.sessionId, text}),
+        signal: abortController.signal,
+      });
+      const result = await response.json();
+      if (!response.ok) {
+        throw new Error(result.detail || result.error || `HTTP ${response.status}`);
+      }
+      state.conversationInFlight = false;
+      renderConversationResult(result);
+      await performAction(result.action, result.audio_url);
+    } catch (error) {
+      if (error.name !== "AbortError") {
+        showWarnings([`会話に失敗しました: ${error}`]);
+      }
+    } finally {
+      if (state.conversationAbortController === abortController) {
+        state.conversationAbortController = null;
+      }
+      state.conversationInFlight = false;
+    }
+  }
+
+  function renderConversationResult(result) {
+    appendConversationMessage("assistant", result.action.speech);
+    elements["conversation-route"].textContent =
+      `${result.route === "fast" ? "軽量" : "中量"}モデル ${result.model} / ${result.timings_ms.total}ms`;
+    elements["trace-id"].textContent = result.trace_id.slice(0, 12);
+    elements.latency.textContent = `${result.timings_ms.total} ms`;
+    elements["action-speech"].textContent = result.action.speech;
+    elements["reason-code"].textContent = result.action.reason_code;
+    elements["action-json"].textContent = JSON.stringify(result.action, null, 2);
+    renderTags(elements["action-tags"], [result.action.emotion, result.action.motion, result.action.gaze]);
+    showWarnings(result.warnings || []);
+  }
+
+  function appendConversationMessage(role, text) {
+    elements["conversation-log"].querySelector(".conversation-empty")?.remove();
+    const message = document.createElement("p");
+    message.className = `conversation-message ${role}`;
+    message.textContent = text;
+    elements["conversation-log"].append(message);
+    while (elements["conversation-log"].children.length > 12) {
+      elements["conversation-log"].firstElementChild.remove();
+    }
+    elements["conversation-log"].scrollTop = elements["conversation-log"].scrollHeight;
+  }
+
+  function setMicState(stateName, label) {
+    elements["mic-led"].dataset.state = stateName;
+    elements["mic-state"].textContent = label;
+  }
+
+  function stopConversation() {
+    cancelAnimationFrame(state.micFrame);
+    state.micFrame = null;
+    if (state.micRecorder?.state === "recording") {
+      state.micRecorder.stop();
+    }
+    state.micRecorder = null;
+    for (const track of state.micStream?.getTracks() || []) {
+      track.stop();
+    }
+    state.micStream = null;
+    state.micAnalyser = null;
+    state.micContext?.close();
+    state.micContext = null;
+    state.micChunks = [];
+    state.micPreRoll = [];
+    state.utteranceActive = false;
+    if (elements["conversation-button"]) {
+      elements["conversation-button"].textContent = "マイク会話を開始";
+      setMicState("off", "MIC OFF");
+    }
+  }
+
   function stopAll() {
     state.agentRunning = false;
     state.abortController?.abort();
     state.abortController = null;
+    state.conversationAbortController?.abort();
+    state.conversationAbortController = null;
+    stopConversation();
     state.inFlight = false;
     clearTimeout(state.timer);
     state.timer = null;

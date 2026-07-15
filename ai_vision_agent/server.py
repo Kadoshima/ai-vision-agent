@@ -12,7 +12,7 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import unquote, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 from .clients import UpstreamError
 from .contracts import ContractError
@@ -79,6 +79,24 @@ def make_handler(
                     payload = self._read_json()
                     self._send_json(HTTPStatus.OK, runtime.cycle(payload))
                     return
+                if parsed.path == "/api/conversation":
+                    payload = self._read_json()
+                    self._send_json(HTTPStatus.OK, runtime.conversation(payload))
+                    return
+                if parsed.path == "/api/conversation/audio":
+                    query = parse_qs(parsed.query)
+                    session_id = query.get("session_id", ["default"])[0]
+                    content_type = self.headers.get("Content-Type", "application/octet-stream")
+                    audio = self._read_bytes(maximum=runtime.settings.max_audio_bytes)
+                    self._send_json(
+                        HTTPStatus.OK,
+                        runtime.transcribe_and_converse(
+                            audio,
+                            content_type=content_type,
+                            session_id=session_id,
+                        ),
+                    )
+                    return
                 if parsed.path == "/api/session/reset":
                     payload = self._read_json()
                     if not isinstance(payload, dict):
@@ -105,6 +123,13 @@ def make_handler(
             self.end_headers()
 
         def _read_json(self) -> Any:
+            raw = self._read_bytes(maximum=runtime.settings.max_request_bytes)
+            try:
+                return json.loads(raw)
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise RequestError("request body must be valid JSON") from exc
+
+        def _read_bytes(self, *, maximum: int) -> bytes:
             raw_length = self.headers.get("Content-Length")
             if raw_length is None:
                 raise RequestError("Content-Length is required")
@@ -112,13 +137,9 @@ def make_handler(
                 length = int(raw_length)
             except ValueError as exc:
                 raise RequestError("invalid Content-Length") from exc
-            if length <= 0 or length > runtime.settings.max_request_bytes:
+            if length <= 0 or length > maximum:
                 raise RequestError("request body exceeds size limit")
-            raw = self.rfile.read(length)
-            try:
-                return json.loads(raw)
-            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-                raise RequestError("request body must be valid JSON") from exc
+            return self.rfile.read(length)
 
         def _serve_live2d(self, path: str) -> None:
             if live2d_dir is None:
@@ -174,7 +195,7 @@ def make_handler(
         def _security_headers(self) -> None:
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("Referrer-Policy", "no-referrer")
-            self.send_header("Permissions-Policy", "camera=(self), microphone=()")
+            self.send_header("Permissions-Policy", "camera=(self), microphone=(self)")
             self.send_header(
                 "Content-Security-Policy",
                 "default-src 'self'; script-src 'self'; style-src 'self'; "

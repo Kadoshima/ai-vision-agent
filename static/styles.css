@@ -413,6 +413,114 @@ h2 {
   background: linear-gradient(135deg, var(--cyan), #78f1c4);
 }
 
+.button.conversation {
+  color: #17102d;
+  border-color: transparent;
+  background: linear-gradient(135deg, #d8a7ff, #ffafd2);
+}
+
+.conversation-panel {
+  margin-top: 14px;
+  padding: 14px;
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  background: rgba(7, 19, 28, 0.72);
+}
+
+.conversation-status {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 9px;
+  align-items: center;
+  color: var(--muted);
+  font-size: 0.75rem;
+}
+
+.conversation-status strong {
+  color: var(--text);
+  letter-spacing: 0.08em;
+}
+
+.mic-led {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: #61717a;
+}
+
+.mic-led[data-state="listening"] {
+  background: var(--cyan);
+  box-shadow: 0 0 14px rgba(85, 230, 220, 0.7);
+}
+
+.mic-led[data-state="speaking"] {
+  background: #ff8ac4;
+  box-shadow: 0 0 16px rgba(255, 138, 196, 0.75);
+  animation: mic-pulse 750ms ease-in-out infinite alternate;
+}
+
+.conversation-log {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 190px;
+  padding: 12px 2px;
+  overflow-y: auto;
+}
+
+.conversation-empty {
+  margin: 0;
+  color: var(--muted);
+  font-size: 0.8rem;
+}
+
+.conversation-message {
+  max-width: 86%;
+  padding: 9px 12px;
+  margin: 0;
+  border-radius: 13px;
+  font-size: 0.85rem;
+  line-height: 1.55;
+}
+
+.conversation-message.user {
+  align-self: flex-end;
+  color: #071b20;
+  background: rgba(120, 241, 196, 0.92);
+  border-bottom-right-radius: 3px;
+}
+
+.conversation-message.assistant {
+  align-self: flex-start;
+  background: rgba(40, 65, 82, 0.9);
+  border-bottom-left-radius: 3px;
+}
+
+.conversation-form {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 8px;
+}
+
+.conversation-form input {
+  min-width: 0;
+  padding: 0 13px;
+  color: var(--text);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  outline: none;
+  background: rgba(3, 11, 17, 0.8);
+  font: inherit;
+}
+
+.conversation-form input:focus {
+  border-color: rgba(85, 230, 220, 0.55);
+}
+
+@keyframes mic-pulse {
+  to { transform: scale(1.45); }
+}
+
 .button.danger {
   color: #ffdfe3;
   border-color: rgba(255, 110, 124, 0.28);

@@ -1,4 +1,4 @@
-"""HTTP clients for Ollama and VOICEVOX."""
+"""HTTP clients for Ollama, speech recognition, and VOICEVOX."""
 
 from __future__ import annotations
 
@@ -128,6 +128,43 @@ class OllamaClient:
             raise UpstreamError("Ollama response is missing message.content")
         return _parse_model_json(message["content"])
 
+    def chat_text(
+        self,
+        *,
+        system: str,
+        prompt: str,
+        temperature: float = 0.3,
+    ) -> str:
+        payload = {
+            "model": self.model,
+            "messages": [
+                {"role": "system", "content": system},
+                {"role": "user", "content": prompt},
+            ],
+            "stream": False,
+            "think": False,
+            "keep_alive": self.keep_alive,
+            "options": {
+                "temperature": temperature,
+                "num_ctx": self.num_ctx,
+            },
+        }
+        response = _json_request(
+            f"{self.base_url}/api/chat",
+            method="POST",
+            payload=payload,
+            timeout=self.timeout_seconds,
+        )
+        if not isinstance(response, dict):
+            raise UpstreamError("Ollama response must be an object")
+        message = response.get("message")
+        if not isinstance(message, dict) or not isinstance(message.get("content"), str):
+            raise UpstreamError("Ollama response is missing message.content")
+        text = " ".join(message["content"].split()).strip()
+        if not text:
+            raise UpstreamError("model returned an empty text response")
+        return text
+
     def status(self) -> dict[str, Any]:
         version = _json_request(f"{self.base_url}/api/version", timeout=min(self.timeout_seconds, 5.0))
         tags = _json_request(f"{self.base_url}/api/tags", timeout=min(self.timeout_seconds, 10.0))
@@ -195,3 +232,35 @@ class VoicevoxClient:
         raw, _ = _request(f"{self.base_url}/version", timeout=min(self.timeout_seconds, 5.0))
         version = raw.decode("utf-8", errors="replace").strip().strip('"')
         return {"ok": bool(version), "version": version, "speaker": self.speaker}
+
+
+@dataclass(frozen=True)
+class FasterWhisperClient:
+    base_url: str
+    timeout_seconds: float = 60.0
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "base_url", self.base_url.rstrip("/"))
+
+    def transcribe(self, audio: bytes, *, content_type: str, language: str = "ja") -> dict[str, Any]:
+        query = urllib.parse.urlencode({"language": language})
+        raw, _ = _request(
+            f"{self.base_url}/transcribe?{query}",
+            method="POST",
+            body=audio,
+            content_type=content_type,
+            timeout=self.timeout_seconds,
+        )
+        try:
+            result = json.loads(raw)
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise UpstreamError("faster-whisper returned invalid JSON") from exc
+        if not isinstance(result, dict) or not isinstance(result.get("text"), str):
+            raise UpstreamError("faster-whisper response is missing text")
+        return result
+
+    def status(self) -> dict[str, Any]:
+        result = _json_request(f"{self.base_url}/readyz", timeout=min(self.timeout_seconds, 5.0))
+        if not isinstance(result, dict):
+            raise UpstreamError("faster-whisper readiness response must be an object")
+        return result

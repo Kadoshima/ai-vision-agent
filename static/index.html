@@ -51,9 +51,26 @@
         <div class="controls">
           <button id="camera-button" class="button secondary" type="button">カメラを開始</button>
           <button id="agent-button" class="button primary" type="button" disabled>Agentを開始</button>
+          <button id="conversation-button" class="button conversation" type="button">マイク会話を開始</button>
           <button id="observe-button" class="button secondary" type="button" disabled>今すぐ観測</button>
           <button id="stop-button" class="button danger" type="button" disabled>停止</button>
         </div>
+
+        <section class="conversation-panel" aria-label="音声会話">
+          <div class="conversation-status">
+            <span id="mic-led" class="mic-led"></span>
+            <strong id="mic-state">MIC OFF</strong>
+            <span id="conversation-route">話しかけると自動で応答します</span>
+          </div>
+          <div id="conversation-log" class="conversation-log" aria-live="polite">
+            <p class="conversation-empty">マイク会話、または下の入力欄から会話を開始できます。</p>
+          </div>
+          <form id="conversation-form" class="conversation-form">
+            <input id="conversation-input" type="text" maxlength="1000" autocomplete="off"
+              placeholder="テキストでも話しかけられます">
+            <button class="button primary" type="submit">送信</button>
+          </form>
+        </section>
 
         <p id="activity" class="activity" role="status">待機中</p>
         <p id="live2d-credit" class="live2d-credit" hidden>
@@ -72,6 +89,7 @@
           </div>
           <dl class="runtime-grid">
             <div><dt>Model</dt><dd id="model-name">-</dd></div>
+            <div><dt>Fast model</dt><dd id="fast-model-name">-</dd></div>
             <div><dt>Live2D</dt><dd id="live2d-state">未設定</dd></div>
             <div><dt>Trace</dt><dd id="trace-id">-</dd></div>
             <div><dt>Latency</dt><dd id="latency">-</dd></div>

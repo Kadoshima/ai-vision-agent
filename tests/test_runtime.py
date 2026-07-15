@@ -62,6 +62,19 @@ class FakeVoicevox:
         return {"ok": not self.fail, "version": "test"}
 
 
+class FakeTranscriber:
+    def __init__(self, text: str = "今日の調子はどう？") -> None:
+        self.text = text
+        self.calls: list[dict[str, object]] = []
+
+    def transcribe(self, audio, *, content_type, language="ja"):
+        self.calls.append({"audio": audio, "content_type": content_type, "language": language})
+        return {"text": self.text, "language": language, "inference_ms": 10}
+
+    def status(self):
+        return {"ok": True, "model": "small"}
+
+
 class RuntimeTest(unittest.TestCase):
     def settings(self, **overrides) -> Settings:
         values = {
@@ -198,6 +211,84 @@ class RuntimeTest(unittest.TestCase):
         with self.assertRaisesRegex(RequestError, "does not match"):
             runtime.cycle(payload)
         self.assertEqual([], ollama.calls)
+
+    def test_short_conversation_uses_fast_model_and_tts(self) -> None:
+        deep = FakeOllama([])
+        fast = FakeOllama([action("いい調子だよ。今日は何を進めようか？")])
+        voicevox = FakeVoicevox()
+        runtime = AgentRuntime(
+            self.settings(),
+            ollama=deep,
+            fast_ollama=fast,
+            voicevox=voicevox,
+            transcriber=FakeTranscriber(),
+        )
+
+        result = runtime.conversation({"session_id": "talk", "text": "今日の調子はどう？"})
+
+        self.assertEqual("fast", result["route"])
+        self.assertEqual("qwen3.5:2b", result["model"])
+        self.assertEqual("いい調子だよ。今日は何を進めようか？", result["action"]["speech"])
+        self.assertEqual(1, len(fast.calls))
+        self.assertEqual([], deep.calls)
+        self.assertIsNotNone(result["audio_url"])
+
+    def test_visual_question_uses_deep_model_and_cached_observation(self) -> None:
+        deep = FakeOllama([observation("机に赤い本がある"), action("赤い本が見えます。"), action("直近の観測では赤い本が見えたよ。")])
+        runtime = AgentRuntime(
+            self.settings(tts_enabled=False),
+            ollama=deep,
+            fast_ollama=FakeOllama([]),
+            voicevox=FakeVoicevox(),
+            transcriber=FakeTranscriber(),
+        )
+        runtime.cycle(self.payload("visual-talk"))
+
+        result = runtime.conversation({"session_id": "visual-talk", "text": "カメラには何が見えてる？"})
+
+        self.assertEqual("deep", result["route"])
+        self.assertEqual("机に赤い本がある", result["visual_context"]["summary"])
+        self.assertIn("Visual context", deep.calls[-1]["prompt"])
+
+    def test_audio_is_transcribed_then_routed_to_conversation(self) -> None:
+        transcriber = FakeTranscriber("こんにちは、元気？")
+        runtime = AgentRuntime(
+            self.settings(tts_enabled=False),
+            ollama=FakeOllama([]),
+            fast_ollama=FakeOllama([action("元気だよ。話せてうれしい。")]),
+            voicevox=FakeVoicevox(),
+            transcriber=transcriber,
+        )
+
+        result = runtime.transcribe_and_converse(
+            b"fake-webm",
+            content_type="audio/webm;codecs=opus",
+            session_id="audio-talk",
+        )
+
+        self.assertEqual("こんにちは、元気？", result["transcript"]["text"])
+        self.assertEqual("元気だよ。話せてうれしい。", result["action"]["speech"])
+        self.assertEqual("audio/webm;codecs=opus", transcriber.calls[0]["content_type"])
+
+    def test_conversation_reply_removes_an_exact_echo_of_user_text(self) -> None:
+        cleaned = AgentRuntime._clean_conversation_reply(
+            "「今日もよろしく。短く返事して。」 「もちろん。今日もよろしくね。」",
+            user_text="今日もよろしく。短く返事して。",
+        )
+
+        self.assertEqual("もちろん。今日もよろしくね。", cleaned)
+
+    def test_empty_echo_fallback_stays_conversational(self) -> None:
+        cleaned = AgentRuntime._clean_conversation_reply(
+            "「今日もよろしく。短く返事して。」",
+            user_text="今日もよろしく。短く返事して。",
+        )
+
+        self.assertEqual("", cleaned)
+        self.assertEqual(
+            "もちろん。今日もよろしくね。",
+            AgentRuntime._empty_conversation_fallback("今日もよろしく。短く返事して。"),
+        )
 
 
 if __name__ == "__main__":

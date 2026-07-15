@@ -86,6 +86,19 @@ class ServerTest(unittest.TestCase):
         self.assertEqual("mock_laboratory", result["observation"]["scene"])
         self.assertIsNone(result["audio_url"])
 
+    def test_mock_text_conversation(self) -> None:
+        status, headers, raw = self.harness.request(
+            "POST",
+            "/api/conversation",
+            {"session_id": "browser-talk", "text": "テスト会話"},
+        )
+        result = json.loads(raw)
+
+        self.assertEqual(200, status)
+        self.assertEqual("『テスト会話』と聞こえました。", result["action"]["speech"])
+        self.assertEqual("fast", result["route"])
+        self.assertEqual("no-store", headers["Cache-Control"])
+
     def test_live2d_traversal_is_not_served(self) -> None:
         status, _, _ = self.harness.request("GET", "/live2d/../../README.md")
         self.assertEqual(404, status)

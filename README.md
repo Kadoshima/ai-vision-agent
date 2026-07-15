@@ -1,112 +1,108 @@
 # AI Vision Agent Runtime
 
-Camera-to-character MVP runtime for the AI Vision autonomous agent.
+Local camera observation and hands-free character conversation runtime.
 
-## Implementation Status
+## Implementation status
 
-Implemented and locally verified:
+Runtime 0.2.0 is deployed on k3s with:
 
-- browser camera capture and scene-change-triggered loop
-- separate Ollama observation and decision calls with strict JSON schemas
-- bounded in-memory session history, repetition suppression, and WAV cache
-- VOICEVOX synthesis with visual-only degradation when TTS is unavailable
-- optional always-speak test mode with an Observation-summary fallback
-- Live2D action adapter and Web Audio lip sync
+- browser camera capture, scene-change-triggered autonomous observation loop
+- browser microphone capture, voice activity detection, automatic turn ending,
+  and playback interruption when the user starts speaking
+- faster-whisper `small` Japanese STT on a dedicated RTX A5000
+- qwen3.5:2b for short conversation and qwen3.5:9b for visual/complex turns
+- cached visual Observation context injected into later conversation turns
+- bounded in-memory observation and dialogue history
+- VOICEVOX synthesis, browser audio playback, and Web Audio lip sync
+- Live2D action adapter and the separately managed Momose Hiyori sample on PVC
 - health, readiness, status, and Prometheus-format metrics endpoints
 
-The checked-in fallback avatar works without external assets. Runtime 0.1.4 is
-deployed on k3s and has completed a real qwen3.5:9b multimodal
-observation/decision cycle and
-a VOICEVOX synthesis check. The deployment also renders the official Mark-kun
-sample model from the separately managed Live2D PVC. See the
-[k3s runbook](../../k3s/apps/ai-vision-agent/README.md) for deployment status
-and access URLs.
-
-The service hosts a browser UI and runs one complete cycle:
+The two runtime paths are:
 
 ```text
 browser camera
-  -> Ollama visual observation JSON
-  -> Ollama action JSON
-  -> VOICEVOX WAV
-  -> Live2D adapter and browser audio
+  -> qwen3.5:9b visual Observation JSON
+  -> qwen3.5:9b autonomous Action JSON
+  -> VOICEVOX WAV + Live2D
+
+browser microphone
+  -> browser VAD -> faster-whisper transcript
+  -> qwen3.5:2b or qwen3.5:9b natural-language reply
+  -> allowlisted Runtime Action -> VOICEVOX WAV + Live2D
 ```
 
-Images are processed in memory and are not written to disk. The runtime keeps
-only a bounded text history per browser session and a bounded in-memory WAV
-cache.
+Camera frames and microphone audio are processed in memory and are not written
+to disk. Session text and generated WAV data use bounded in-memory caches and
+are lost when the Pod restarts.
 
-## Local Mock Run
+## Local mock run
 
-Mock mode does not require Ollama or VOICEVOX.
+Mock mode does not require Ollama, faster-whisper, or VOICEVOX. Text conversation
+and camera-cycle contracts remain testable; microphone transcription requires
+the STT service.
 
 ```bash
 cd services/ai-vision-agent
 AI_VISION_MOCK_MODE=true AI_VISION_TTS_ENABLED=false \
+AI_VISION_STT_ENABLED=false \
   python3 -m ai_vision_agent.server --host 127.0.0.1 --port 8080
 ```
 
-Open `http://127.0.0.1:8080`. Browser camera access works on localhost. A LAN
-URL using plain HTTP is not a secure browser context; use HTTPS for remote
-access.
+Open `http://127.0.0.1:8080`. Browser camera and microphone APIs work on
+localhost. A LAN URL using plain HTTP is not a secure browser context.
 
-## Local Real Run
-
-Prepare the model in Ollama and start VOICEVOX, then run:
-
-```bash
-ollama pull qwen3.5:9b
-
-AI_VISION_OLLAMA_URL=http://127.0.0.1:11434 \
-AI_VISION_VOICEVOX_URL=http://127.0.0.1:50021 \
-python3 -m ai_vision_agent.server --host 127.0.0.1 --port 8080
-```
-
-Important environment variables:
+## Configuration
 
 | Variable | Default |
 |---|---|
 | `AI_VISION_OLLAMA_URL` | `http://ollama.ollama.svc.cluster.local:11434` |
 | `AI_VISION_OLLAMA_MODEL` | `qwen3.5:9b` |
+| `AI_VISION_OLLAMA_FAST_MODEL` | `qwen3.5:2b` |
 | `AI_VISION_OLLAMA_NUM_CTX` | `8192` |
+| `AI_VISION_STT_URL` | `http://faster-whisper:8000` |
+| `AI_VISION_STT_ENABLED` | `true` |
+| `AI_VISION_STT_TIMEOUT_SECONDS` | `60` |
 | `AI_VISION_VOICEVOX_URL` | `http://voicevox:50021` |
 | `AI_VISION_VOICEVOX_SPEAKER` | `3` |
 | `AI_VISION_TTS_ENABLED` | `true` |
-| `AI_VISION_ALWAYS_SPEAK` | `false`; make every successful cycle speak for testing |
+| `AI_VISION_ALWAYS_SPEAK` | `false`; make autonomous cycles speak for testing |
 | `AI_VISION_MOCK_MODE` | `false` |
 | `AI_VISION_PERSONA` | Built-in short Japanese laboratory persona |
 | `AI_VISION_LIVE2D_DIR` | `/live2d` |
 
-## HTTP Endpoints
+## HTTP endpoints
 
 | Endpoint | Purpose |
 |---|---|
 | `GET /healthz` | Process liveness |
-| `GET /readyz` | Ollama model and VOICEVOX readiness |
+| `GET /readyz` | Both Ollama models, STT, and VOICEVOX readiness |
 | `GET /api/status` | UI-readable upstream status |
 | `GET /api/config` | Public browser configuration |
-| `POST /api/cycle` | Run observation, decision, and TTS |
-| `POST /api/session/reset` | Clear one session's text history |
+| `POST /api/cycle` | Run camera observation, autonomous decision, and TTS |
+| `POST /api/conversation` | Run one text conversation turn |
+| `POST /api/conversation/audio?session_id=...` | Transcribe one audio turn and respond |
+| `POST /api/session/reset` | Clear one session's observation/dialogue history |
 | `GET /api/audio/<trace>.wav` | Read a bounded cached synthesis result |
 | `GET /metrics` | Prometheus text metrics |
 
-Cycle request:
+Text conversation request:
 
 ```json
 {
   "session_id": "browser-example",
-  "mime_type": "image/jpeg",
-  "image_base64": "/9j/..."
+  "text": "今カメラには何が見えてる？"
 }
 ```
 
-## Live2D Assets
+Audio conversation accepts `audio/webm`, `audio/ogg`, `audio/wav`, `audio/mp4`,
+or `audio/mpeg` as the raw request body. The browser uses MediaRecorder and sends
+the selected supported format directly.
+
+## Live2D assets
 
 Live2D Cubism Core and model files are not committed or built into the image.
-Their licenses and model-specific terms must be handled by the operator.
-
-The browser always loads `/live2d/bootstrap.js`. Populate the mounted Live2D
-directory with:
+Their licenses and model-specific terms are handled by the operator. The current
+PVC contains the official Momose Hiyori PRO runtime and:
 
 ```text
 bootstrap.js
@@ -114,42 +110,40 @@ pixi.min.js
 unsafe-eval.min.js
 live2dcubismcore.min.js
 cubism4.min.js
-model/
-  model3.json
-  ... model textures, motions, and expressions
+model/hiyori_pro_t11.model3.json
+model/hiyori_pro_t11.moc3
+model/hiyori_pro_t11.2048/*.png
+model/motion/*.motion3.json
 ```
 
-`live2d/bootstrap.example.js` shows the generic bridge registration. The
-deployed Mark-kun integration uses `live2d/mark.bootstrap.example.js`,
-PixiJS 6.5.10, @pixi/unsafe-eval 6.5.10 for a strict CSP, and
-pixi-live2d-display 0.4.0. It expects
-`model/mark_free_t04.model3.json`, maps the included motion groups to the Agent
-action allowlist, and does not request expression files because this sample
-contains none. Copy the selected template to `bootstrap.js` on the PVC.
-
-The Mark-kun UI displays the attribution required by the Live2D original
-character sample terms. Keep the character's cartoon identity and re-check the
-current material agreement, sample-specific terms, and Cubism SDK license before
-redistribution or a change of use. Without runtime assets the UI remains fully
-usable with a clearly marked fallback avatar.
+`live2d/hiyori.bootstrap.example.js` maps Hiyori's motion groups to the Agent
+allowlist. The sample has no expression files, so emotion is expressed through
+motion, gaze, speech, and UI state. Hiyori's individual condition prohibits
+design changes. The UI displays the required long-form attribution. Review the
+[official sample page](https://www.live2d.com/learn/sample/momose-hiyori/) and
+[sample terms](https://www.live2d.com/learn/sample/model-terms/) before use or
+distribution.
 
 ## Tests
 
-From the repository root:
-
 ```bash
-PYTHONPATH=services/ai-vision-agent python3 -m unittest discover -s services/ai-vision-agent/tests -v
+PYTHONPATH=services/ai-vision-agent \
+  python3 -m unittest discover -s services/ai-vision-agent/tests -v
 ```
 
-The current suite contains 16 contract, Runtime, and HTTP server tests. The
-container image `kimlab/ai-vision-agent:0.1.4` has also passed a mock-mode smoke
-test for `/healthz` and `/api/cycle`.
+The current suite contains 22 contract, Runtime, and HTTP server tests. Runtime
+0.2.0 has also passed real-cluster checks for both model routes, Japanese WAV
+transcription, VOICEVOX output, and a headless browser check covering Hiyori,
+microphone permission, text conversation, and audio playback.
 
-## Current Limitations
+## Current limitations
 
-- State, history, metrics, and generated WAV data are lost when the Pod restarts.
-- The MVP handles one HTTP request per observation; it does not use WebSocket.
-- STT, barge-in, external tool execution, and persistent memory are not enabled.
-- Live2D SDK and model assets remain operator-managed under `/live2d`; they are
-  intentionally excluded from Git and the Runtime image.
-- Long-running soak tests and real-model latency measurements remain pending.
+- Conversation is turn-based HTTP; response text and audio are not streamed.
+- Browser VAD interrupts local playback immediately, but an aborted browser
+  request does not cancel inference already running on Ollama.
+- VOICEVOX synthesizes a whole reply before playback. It is currently the main
+  latency bottleneck; sentence-level audio queues are the next optimization.
+- VLM context is the latest cached autonomous Observation, not a fresh frame on
+  every voice turn.
+- State, history, metrics, and generated WAV data are lost after Pod restart.
+- External tool execution and persistent memory remain disabled.

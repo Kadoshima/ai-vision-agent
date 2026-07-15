@@ -2,10 +2,6 @@ FROM python:3.12-slim
 
 WORKDIR /app
 
-COPY ai_vision_agent /app/ai_vision_agent
-COPY static /app/static
-COPY schemas /app/schemas
-
 ENV PYTHONPATH=/app
 ENV PYTHONDONTWRITEBYTECODE=1
 ENV PYTHONUNBUFFERED=1
@@ -17,6 +13,10 @@ ENV AI_VISION_LIVE2D_DIR=/live2d
 RUN useradd --create-home --uid 10001 appuser \
     && mkdir -p /live2d \
     && chown -R appuser:appuser /app /live2d
+
+COPY --chown=appuser:appuser ai_vision_agent /app/ai_vision_agent
+COPY --chown=appuser:appuser static /app/static
+COPY --chown=appuser:appuser schemas /app/schemas
 
 USER appuser
 
