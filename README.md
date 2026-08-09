@@ -59,7 +59,6 @@ and camera-cycle contracts remain testable; microphone transcription requires
 the STT service.
 
 ```bash
-cd services/ai-vision-agent
 AI_VISION_MOCK_MODE=true AI_VISION_TTS_ENABLED=false \
 AI_VISION_STT_ENABLED=false \
   python3 -m ai_vision_agent.server --host 127.0.0.1 --port 8080
@@ -184,8 +183,7 @@ distribution.
 ## Tests
 
 ```bash
-PYTHONPATH=services/ai-vision-agent \
-  python3 -m unittest discover -s services/ai-vision-agent/tests -v
+PYTHONPATH=. python3 -m unittest discover -s tests -v
 ```
 
 The current suite contains 34 contract, Runtime, and HTTP server tests. Runtime
@@ -198,6 +196,14 @@ The real-cluster chunk test transcribed two Japanese fragments in 236ms and
 238ms, preserved their order in the pending turn, produced the first 9B token
 at 0.96s, and made the first phrase WAV available at 1.92s. The cached commit
 acknowledgement is emitted earlier, at roughly 0.56s on warm models.
+
+## STT service
+
+The dedicated faster-whisper service lives in [`stt/`](stt/). Build it with:
+
+```bash
+docker build --tag kimlab/ai-vision-stt:0.2.0 stt
+```
 
 ## Current limitations
 
